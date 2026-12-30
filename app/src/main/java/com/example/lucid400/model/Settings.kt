@@ -3,17 +3,28 @@ package com.example.lucid400.model
 import android.content.Context
 import android.content.SharedPreferences
 
+enum class FlashMode(val label: String) {
+    OFF("关闭"),
+    AUTO("自动"),
+    ON("开启");
+
+    fun next(): FlashMode = entries[(ordinal + 1) % entries.size]
+}
+
 data class SettingsState(
     val selectedFilmId: String = FilmCatalog.DEFAULT_FILM_ID,
-    val aspect: FilmAspect = FilmAspect.RATIO_4_3,
+    val aspect: FilmAspect = FilmAspect.RATIO_3_2,
     val shutterSound: Boolean = true,
     val shutterColor: ShutterColor = ShutterColor.SILVER,
-    val watermark: WatermarkStyle = WatermarkStyle.SIGNATURE,
+    val watermark: WatermarkStyle = WatermarkStyle.DATE_STAMP,
     val watermarkInk: WatermarkInk = WatermarkInk.WHITE,
     val signatureName: String = "LUCID 400",
-    /** Keep the untouched Camera2 RAW as a DNG alongside the developed JPEG. Default preserves 1.2.0 behaviour. */
-    val saveRawDng: Boolean = true,
+    /** Keep the untouched Camera2 RAW as a DNG alongside the developed JPEG. Off by default. */
+    val saveRawDng: Boolean = false,
     val fixedIso: Boolean = false,
+    val flashMode: FlashMode = FlashMode.OFF,
+    /** Tap the viewfinder to focus at that point. Off by default; the camera keeps its normal AF when off. */
+    val tapFocusEnabled: Boolean = false,
     val halationEnabled: Boolean = true,
     val vignetteEnabled: Boolean = true,
     val edgeSofteningEnabled: Boolean = true,
@@ -44,6 +55,8 @@ class SettingsStore(context: Context) {
                 ?.take(24) ?: defaults.signatureName,
             saveRawDng = prefs.getBoolean(KEY_SAVE_RAW_DNG, defaults.saveRawDng),
             fixedIso = prefs.getBoolean(KEY_FIXED_ISO, defaults.fixedIso),
+            flashMode = enum(prefs.getString(KEY_FLASH_MODE, null), defaults.flashMode),
+            tapFocusEnabled = prefs.getBoolean(KEY_TAP_FOCUS, defaults.tapFocusEnabled),
             halationEnabled = prefs.getBoolean(KEY_HALATION, defaults.halationEnabled),
             vignetteEnabled = prefs.getBoolean(KEY_VIGNETTE, defaults.vignetteEnabled),
             edgeSofteningEnabled = prefs.getBoolean(KEY_SOFTENING, defaults.edgeSofteningEnabled),
@@ -66,6 +79,8 @@ class SettingsStore(context: Context) {
             .putString(KEY_SIGNATURE_NAME, state.signatureName.take(24))
             .putBoolean(KEY_SAVE_RAW_DNG, state.saveRawDng)
             .putBoolean(KEY_FIXED_ISO, state.fixedIso)
+            .putString(KEY_FLASH_MODE, state.flashMode.name)
+            .putBoolean(KEY_TAP_FOCUS, state.tapFocusEnabled)
             .putBoolean(KEY_HALATION, state.halationEnabled)
             .putBoolean(KEY_VIGNETTE, state.vignetteEnabled)
             .putBoolean(KEY_SOFTENING, state.edgeSofteningEnabled)
@@ -91,6 +106,8 @@ class SettingsStore(context: Context) {
         private const val KEY_SIGNATURE_NAME = "signature_name"
         private const val KEY_SAVE_RAW_DNG = "save_raw_dng"
         private const val KEY_FIXED_ISO = "fixed_iso"
+        private const val KEY_FLASH_MODE = "flash_mode_v2"
+        private const val KEY_TAP_FOCUS = "tap_focus"
         private const val KEY_HALATION = "fx_halation"
         private const val KEY_VIGNETTE = "fx_vignette"
         private const val KEY_SOFTENING = "fx_softening"

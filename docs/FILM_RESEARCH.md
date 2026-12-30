@@ -247,8 +247,8 @@ Amateur Photographer 评测与公开评测摘要描述它颗粒较粗粝、偏�
 
 ### 胶卷罐插画
 
-- 19 款胶卷罐的罐身配色、金属/塑料盖、片头、标签块和文字排版参考了公开可见的零售包装与实拍图（包括本文件「参考链接」中的 Kodak、Fujifilm、Ilford、CineStill、Lomography 与乐凯产品页，以及公开的电商/零售商品图）。
-- 这些参考只用于判断色彩关系与包装气质；最终图形全部由 `FilmCanister.kt` / `FilmPackDesign.kt` 使用 Compose Canvas 重新绘制。文字写的是胶卷名称、类型、ISO 等通用描述，不复制任何官方 Logo、商标图形、专用字体或整张包装版式。
+- 19 款胶卷使用独立的透明暗盒插画，资源位于 `app/src/main/res/drawable-nodpi/film_*.webp`，由 `FilmCanister.kt` 按胶卷 ID 映射。图标统一放在 512×512 透明画布上，保留各自的长宽比例。
+- 插画参考公开可见的零售包装与实拍图（包括本文件「参考链接」中的 Kodak、Fujifilm、Ilford、CineStill、Lomography 与乐凯产品页，以及公开的电商/零售商品图），用于呈现各款胶卷的包装气质。Lucid 400 与这些厂商无关联，不复制其官方 Logo、专用字体或整张包装版式。
 
 ### 胶片边框与片边标记
 

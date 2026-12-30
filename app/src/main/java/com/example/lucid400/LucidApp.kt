@@ -111,6 +111,9 @@ fun LucidApp(viewModel: LucidViewModel) {
             onDismissNotice = viewModel::dismissNotice,
             onRetryCamera = viewModel::retryCamera,
             onDismissOnboarding = viewModel::dismissOnboarding,
+            onDismissWhatsNew = viewModel::dismissWhatsNew,
+            onTapFocus = viewModel::tapToFocus,
+            onCycleFlash = viewModel::cycleFlashMode,
             onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
             onOpenAppSettings = { openAppSettings(context) },
         )

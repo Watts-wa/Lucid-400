@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.lucid400.camera.LensOption
+import com.example.lucid400.camera.lensIconKind
 import com.example.lucid400.ui.theme.Amber
 import com.example.lucid400.ui.theme.Muted
 import com.example.lucid400.ui.theme.Paper
@@ -117,7 +118,10 @@ fun LensQuickPicker(
                         .padding(horizontal = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SideLensIcon(modifier = Modifier.width(32.dp).height(21.dp))
+                    SideLensIcon(
+                        modifier = Modifier.width(32.dp).height(21.dp),
+                        kind = lensIconKind(lens),
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = lens.displayName,

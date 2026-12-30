@@ -6,6 +6,7 @@ import android.graphics.ImageFormat
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.os.Build
 import android.provider.Settings
@@ -255,6 +256,10 @@ object CameraDetector {
         }
         val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val isoRange = isoRangeObj?.let { "${it.lower}–${it.upper}" } ?: "未知"
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        val afRegionsSupported = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0 &&
+            afModes?.any { it != CaptureRequest.CONTROL_AF_MODE_OFF } == true
+        val flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val pipeline = if (isRaw) CameraPipeline.RAW_DNG else CameraPipeline.JPG_FALLBACK
         val notes = if (isRaw) {
             listOf("Camera2 报告 RAW 输出能力", "DngCreator 可保存原始 DNG", "内部使用 16-bit float 线性光处理")
@@ -294,6 +299,8 @@ object CameraDetector {
             isoMin = isoRangeObj?.lower ?: 100,
             isoMax = isoRangeObj?.upper ?: 3200,
             manualSensorSupported = manualSensor,
+            flashAvailable = flashAvailable,
+            afRegionsSupported = afRegionsSupported,
             isFrontFacing = facing == CameraCharacteristics.LENS_FACING_FRONT,
             rawFormatsAvailable = rawFormatsAvailable,
             rawCapabilityFlag = rawCapability,

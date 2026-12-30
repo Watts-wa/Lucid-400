@@ -31,11 +31,13 @@ import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BrandingWatermark
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterCenterFocus
 import androidx.compose.material.icons.rounded.FormatColorText
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Iso
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Tune
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.text.KeyboardActions
@@ -142,6 +145,11 @@ fun SettingsScreen(
             "已开启：当前为 JPG 兼容模式，无法生成 DNG；切到 RAW 镜头后生效"
         else -> "已开启：原始 RAW 归档为 DNG（Pictures/Lucid400/DNG/）"
     }
+    val tapFocusSubtitle = when {
+        !state.tapFocusEnabled -> "已关闭：仅使用相机自动对焦"
+        capabilities != null && !capabilities.afRegionsSupported -> "已开启：当前镜头不支持点按对焦"
+        else -> "已开启：点按取景画面选择对焦位置，随后继续自动对焦"
+    }
 
     Column(
         modifier = modifier
@@ -175,6 +183,14 @@ fun SettingsScreen(
                     subtitle = isoSubtitle,
                     checked = state.fixedIso,
                     onCheckedChange = { value -> onUpdate { it.copy(fixedIso = value) } },
+                )
+                RowDivider(icon = true)
+                SettingToggleRow(
+                    icon = Icons.Rounded.FilterCenterFocus,
+                    title = "点按对焦",
+                    subtitle = tapFocusSubtitle,
+                    checked = state.tapFocusEnabled,
+                    onCheckedChange = { value -> onUpdate { it.copy(tapFocusEnabled = value) } },
                 )
                 RowDivider(icon = true)
                 SettingToggleRow(
@@ -267,7 +283,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(22.dp))
             Text(
-                text = "Lucid 400  1.2.2  ·  开源软件（GPL-3.0-or-later）·  by Watts\n独立项目，与任何胶卷厂商无关联、未获授权或赞助。",
+                text = "Lucid 400  1.2.3  ·  开源软件（GPL-3.0-or-later）·  by Watts\n独立项目，与任何胶卷厂商无关联、未获授权或赞助。",
                 color = Muted.copy(alpha = 0.78f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.5.sp,
@@ -559,6 +575,7 @@ private fun fmt(value: Float): String = String.format(Locale.US, "%.2f", value)
 
 @Composable
 fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val uriHandler = LocalUriHandler.current
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -606,7 +623,7 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "把一卷胶卷的影调、色彩与颗粒，烧录进最原始的传感器数据里。",
+                text = "一台直接读取 RAW 的开源胶片模拟相机。",
                 color = PaperDim,
                 fontFamily = FontFamily.Serif,
                 fontSize = 17.sp,
@@ -614,94 +631,74 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                CompactPill("v1.2.2")
+                CompactPill("v1.2.3")
                 CompactPill("19 款胶卷")
                 CompactPill("GPL-3.0")
                 CompactPill("by Watts")
             }
-
-            AboutSection("它是什么")
-            AboutParagraph(
-                "Lucid 400 是一台开源的胶片模拟相机。它不把预设做成贴在图上的滤镜：在支持 Camera2 RAW 的设备上，默认从 RAW_SENSOR / RAW10 / RAW12 获取传感器原始读数，在至少 16-bit float 的线性光空间里完成整条显影管线。设置中的「保存原始 RAW (DNG)」默认开启时，样张会用 DngCreator 归档原始 DNG；关闭后只保存冲洗成片。"
-            )
-            AboutParagraph(
-                "取景器里的实时画面来自相机 YUV 流，并用一枚轻量色彩矩阵做近似提示；真正保存的成片不会经过这条预览捷径。若设备不提供 RAW，主界面会持续显示醒目的 JPG 兼容模式警告，并如实写入成片与元数据。"
+            ProjectLinkCard(
+                onClick = {
+                    runCatching { uriHandler.openUri("https://github.com/Watts-wa/Lucid-400") }
+                },
             )
 
-            AboutSection("一张照片如何被冲洗")
-            ProcessStep("01", "RAW 与传感器校正", "Camera2 RAW 采集；开启「保存原始 RAW (DNG)」时用 DngCreator 归档原始 DNG。线性化、黑/白电平、坏点校正、镜头阴影、Bayer 域白平衡、色彩矩阵 CCM、Malvar-He-Cutler 去马赛克依次完成。")
-            ProcessStep("02", "曝光与光学效应", "曝光归一化在浮点中保留大于 1 的高光。随后横向色差、暗角、四角柔化，以及只取高光边缘、以暖色额外曝光叠加的 Halation。")
-            ProcessStep("03", "胶片骨架 · H&D 密度曲线", "每款胶卷都有独立的趾部、中间调斜率与高光肩部。暗部柔和抬升、高光平滑压缩，再由随胶卷变化的扫描密度范围得到对比度，而不是一个对比度滑块。")
-            ProcessStep("04", "密度域颗粒与色彩响应", "颗粒在光密度域合成：细胞大小、空间聚集、RGB 相关性与随曝光变化的强度都来自预设，不是逐像素高斯噪声。色彩响应由胶片矩阵、整体/分区饱和度与阴影/中间调/高光色偏组成；黑白卷用 B&W Mix 近似光谱响应。")
-            ProcessStep("05", "显示映射与物理缺陷", "扫描/显示映射到 sRGB 后，灰尘、划痕、片门抖动等机械缺陷作为可独立关闭的兜底选项才被加入，然后裁切、按手机物理方向旋转、水印与 JPEG 编码。")
-
-            AboutSection("相机与拍摄")
+            AboutSection("软件")
             AboutParagraph(
-                "固定 ISO：开启后相机会锁定到当前胶卷的标称 ISO，只通过快门时间自动调整曝光；切换胶卷时会重新对齐。若胶卷 ISO 超出镜头支持范围，会取最接近的可用值并在界面提示。固定 ISO 依赖 Camera2 手动传感器能力，不支持的镜头会明确提示并保持自动曝光。"
+                "Lucid 400 是一台开源的胶片模拟相机。支持 Camera2 RAW 的设备会直接读取 RAW_SENSOR / RAW10 / RAW12，在至少 16-bit 浮点的线性光空间中完成显影；没有可用 RAW 时使用 JPG 兼容模式。"
             )
             AboutParagraph(
-                "原生镜头切换：右下角的侧面镜头图标上方会弹出一个小窗，只列出 Android Camera2 报告、且满足 RAW 与至少 800 万像素要求的原生镜头；不合格的直接不显示。小窗只写镜头名称（超广角 / 主摄 / 长焦）和 35 mm 等效焦段，点空白处即可关闭。相同焦距的重复上报会先去重，每次冷启动默认调用主摄；同一进程内切换后可在返回应用时保留所选镜头。"
-            )
-            AboutParagraph(
-                "方向与相册：界面始终锁定竖屏、不随旋转改变布局；加速度计识别手机物理朝向，使横拍与竖拍的成片按正确方向保存，保存 DNG 时也使用同一方向。底部相册先打开总览页：上方「已冲洗」显示最新一张成片，点入底片册后可双指缩放、双击放大/还原并拖动；下方「冲洗中」显示当前缩略图、阶段、百分比与排队张数，卡片不响应点击。"
-            )
-            AboutParagraph(
-                "保存原始 RAW (DNG)：设置 → 拍摄 → 「保存原始 RAW (DNG)」默认开启。开启时，每张 RAW 成片会同时在 Pictures/Lucid400/DNG/ 留下原始 DNG；关闭后仍使用 RAW 显影，但只保存 JPEG，不写 DNG。"
-            )
-            AboutParagraph(
-                "异步暗房：按下快门后只等待这张照片完成短促的捕获，显影、保存和缩略图生成由后台串行队列处理（1 张正在冲洗 + 最多 3 张等待）。显影时取景框保持可用，可继续拍下一张；队列满 4 张时快门暂时锁定并在底部提示，直到有一张出片。"
-            )
-            AboutParagraph(
-                "实时预览恢复高分辨率，使用接近 1280×960 的 4:3 YUV 流、轻量色彩矩阵与独立预览线程，便于在取景时判断是否对上焦；原先的「预览近似」小标签已经移除。取景框周围的提示不参与布局，因此拍照前后取景框位置保持固定。"
-            )
-            AboutParagraph(
-                "水印与片边：可单独选择白色或橙色水印文字。签名与签名 + 日期提供「签名名字」输入框（默认 LUCID 400，最多 24 个字符，留空时回退 LUCID 400）；开发者名字不会自动出现在照片里。新增「纯日期」：右下角橙红色发光日期戳，类似胶片相机的石英日期背，格式为「'年 月 日」。胶片边框的齿孔和全部片边字只沿着两条长边排布，短边只保留细黑边；竖幅成片会沿左右长边旋转排字，接近真实 135 胶片把长边作为片边、短边作为裁切边的做法。"
+                "成片与 DNG 保存在 Pictures/Lucid400/；「保存原始 RAW (DNG)」默认关闭。实时取景来自相机 YUV 流，保存的成片由独立的 RAW 显影流程生成。"
             )
 
-            AboutSection("十九款胶卷")
+            AboutSection("显影流程")
+            ProcessStep("01", "RAW 校正", "解包 RAW，处理黑/白电平、坏点、镜头阴影、白平衡与色彩矩阵，再完成去马赛克。")
+            ProcessStep("02", "曝光与光学", "在浮点线性光中保留高光，加入色差、暗角、边缘柔化与 Halation。")
+            ProcessStep("03", "胶片与颗粒", "每款胶卷使用独立的 H&D 密度曲线、色彩响应与密度域颗粒；黑白卷以 B&W Mix 近似光谱响应。")
+            ProcessStep("04", "输出", "映射到 sRGB，裁切、按手机方向旋转、添加水印并编码为 JPEG。")
+
+            AboutSection("拍摄功能")
+            AboutParagraph(
+                "点按对焦默认关闭。开启后点按取景画面选择对焦位置，约 3 秒后自动恢复连续对焦；关闭时仅使用相机自动对焦。"
+            )
+            AboutParagraph(
+                "固定 ISO 把传感器灵敏度锁定到当前胶卷的 ISO，只通过快门时间调整曝光。原生镜头切换只列出满足 RAW 与 800 万像素要求的镜头，按 35 mm 等效焦段命名，冷启动默认主摄。"
+            )
+            AboutParagraph(
+                "闪光灯支持关闭、自动、开启三档，默认关闭。固定 ISO 开启时无法使用闪光灯；设备不支持闪光灯时按钮会禁用。"
+            )
+            AboutParagraph(
+                "异步暗房最多容纳 4 张照片：1 张冲洗中、3 张等待。相册可以查看冲洗进度；底片册支持缩放与拖动，单击画面可隐藏或显示全部界面，方便全屏看图。"
+            )
+            AboutParagraph(
+                "水印可选 Lucid 签名、签名 + 日期、纯日期日期戳与胶片边框；文字有白色、橙色，签名名字默认 LUCID 400。"
+            )
+
+            AboutSection("19 款胶卷")
             AboutParagraph(
                 "Portra 400、Gold 200、Ektar 100、UltraMax 400 / 全能 400、Superia X-Tra 400、Pro 400H、Velvia 50、Provia 100F、Ektachrome E100、Tri-X 400、HP5 Plus 400、Acros 100 II、CineStill 800T、Delta 100、LomoChrome Purple、乐凯 C400、乐凯 C200、乐凯 SHD 100、乐凯 SHD 400。"
             )
             AboutParagraph(
-                "每款胶卷的预设都是可版本化的数据：影调（趾部、斜率、肩部、扫描密度范围）、色彩（染料串扰矩阵、饱和度、分区色调）、黑白 Mix、颗粒（强度、尺寸、曝光依赖、RGB 相关性、聚集程度）、Halation、镜头与光学、以及缺陷倾向。当前预设目录版本为 ${FilmCatalog.CATALOG_VERSION}。"
+                "每款胶卷都有独立的影调、色彩、颗粒、Halation 与光学参数，并配有单独的暗盒图标。"
             )
 
-            AboutSection("开发者")
-            AboutParagraph(
-                "Watts：Lucid 400 的设计、开发与维护者。这个项目以 GPL-3.0-or-later 开源，欢迎学习、修改与再分发；署名只用于说明作者，不改变开源许可。"
-            )
-
-            AboutSection("边界与诚实声明")
-            HonestBlock(
-                "JPG 兼容模式是显式降级",
-                "当设备或当前镜头未暴露可用的 Camera2 RAW 时，Lucid 400 不会静默用 JPG 冒充高规格管线。相册与设置会持续显示警告，成片边框标记为 JPG COMPAT，元数据 pipeline 字段记为 JPG_FALLBACK。"
-            )
-            HonestBlock(
-                "这是估算模拟，不是光谱测量",
-                "手机 RGB 传感器无法严格重建胶片完整光谱。各胶卷特征来自厂商资料与公开实拍观察，所有数值是为移动成像调校的估算参数，不是厂商 LUT，也不是物理级光谱还原。黑白卷的 B&W Mix 与彩色卷色彩敏感描述同样只是近似。"
-            )
-            HonestBlock(
-                "与胶卷厂商无关联",
-                "Portra、Gold、Ektar、UltraMax、Superia、Velvia、Provia、Ektachrome、Tri-X、HP5、Acros、CineStill、Delta、LomoChrome、乐凯等名称与商标归各自权利人所有。Lucid 400 是独立开源项目，未获任何胶卷厂商的授权、合作、赞助或认可，也不代表其出品。"
-            )
-            HonestBlock(
-                "设备范围与预览",
-                "基于 OPPO Find X9（Android 16）的目标设备开发，并按 Camera2 标准做通用能力检测：冷启动优先使用按等效焦段识别的主摄，主摄不可用时才回退到其它 RAW 镜头或 JPG 兼容路径。镜头列表完全由手机 Camera2 报告的原生摄像头决定；不同 ColorOS 版本若隐藏了某颗物理镜头，本软件无法凭空列出它。实时取景画面是高分辨率风格近似，只有按下快门后生成的成片走完整显影流程。"
-            )
+            AboutSection("兼容与边界")
+            HonestBlock("JPG 兼容模式", "设备或当前镜头没有可用 RAW 时进入该模式，界面、成片元数据与片边标记都会注明。")
+            HonestBlock("风格化模拟", "成片是胶片风格模拟，不是胶卷厂商的官方 LUT，也不是物理级光谱还原。")
+            HonestBlock("设备支持", "RAW / DNG、固定 ISO、闪光灯、点按对焦与镜头列表由设备的 Camera2 能力决定；当前为单帧 RAW 显影，不含多帧 HDR 融合。")
 
             AboutSection("开源许可")
             AboutParagraph(
-                "Lucid 400 以 GNU General Public License v3.0 or later 发布。完整源代码、GPL-3.0 许可文本、公开资料出处与开发说明随工程一并提供。界面中的胶卷罐插画、标志与快门音效均由本工程绘制或合成；标题、关于页标志与成片文字使用的 Consolas 风格字体是 SIL OFL 许可的 Inconsolata（Consolas 本身为微软专有字体，不能随开源应用再分发）。没有使用任何胶卷厂商的官方标志、包装设计或第三方 LUT。"
+                "Lucid 400 以 GNU General Public License v3.0 or later 发布，源码与许可文本随工程提供。Inconsolata 字体使用 SIL OFL 1.1。"
             )
             AboutParagraph(
-                "你可以自由学习、修改与再分发；若分发修改后的版本，请遵循 GPL-3.0-or-later 的相同许可条款，并保留独立项目与非官方声明。"
+                "Lucid 400 是独立开源项目，与任何胶卷厂商无关联，未获授权、合作或赞助。胶卷名称与商标归各自权利人所有。"
             )
 
             Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "LUCID 400  ·  v1.2.2  ·  CATALOG ${FilmCatalog.CATALOG_VERSION}  ·  19 STOCKS\nDesigned & developed by Watts. Built with care for people who still love the ritual of film.",
+                text = "LUCID 400  ·  v1.2.3  ·  19 STOCKS",
                 color = Muted.copy(alpha = 0.8f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.5.sp,
@@ -1194,6 +1191,52 @@ private fun CompactPill(text: String) {
             fontFamily = FontFamily.Monospace,
             fontSize = 10.sp,
             letterSpacing = 0.4.sp,
+        )
+    }
+}
+
+@Composable
+private fun ProjectLinkCard(onClick: () -> Unit) {
+    val shape = RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp)
+            .clip(shape)
+            .background(InkRaised)
+            .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
+            .clickable(role = Role.Button, onClickLabel = "打开 GitHub 项目", onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Code,
+            contentDescription = null,
+            tint = Amber,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(11.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "GitHub 项目",
+                color = Paper,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "github.com/Watts-wa/Lucid-400",
+                color = PaperDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.OpenInNew,
+            contentDescription = null,
+            tint = Amber,
+            modifier = Modifier.size(18.dp),
         )
     }
 }

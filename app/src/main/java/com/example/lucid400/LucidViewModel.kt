@@ -26,6 +26,7 @@ import com.example.lucid400.film.DevelopOptions
 import com.example.lucid400.film.FilmDevelopPipeline
 import com.example.lucid400.film.FilmMath
 import com.example.lucid400.model.FilmAspect
+import com.example.lucid400.model.FlashMode
 import com.example.lucid400.model.SettingsState
 import com.example.lucid400.model.SettingsStore
 import kotlinx.coroutines.CancellationException
@@ -74,6 +75,9 @@ data class CameraUiState(
     val cameraError: String? = null,
     /** One-time first-run hint: long-press the top-left Lucid-400 wordmark to open Settings. */
     val showOnboarding: Boolean = false,
+    /** One-time highlights after installing or updating to a new version code. */
+    val showWhatsNew: Boolean = false,
+    val versionName: String = "",
     /** Currently developing frame; null when the queue is idle. */
     val developing: DevelopingJobUi? = null,
     /** Frames waiting behind the one being developed (does not include the active job). */
@@ -108,6 +112,9 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
     private val app: Application = application
     private val store = SettingsStore(app)
     private val prefs = app.getSharedPreferences(SettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+    private val appPackageInfo = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull()
+    private val currentVersionCode: Int = appPackageInfo?.longVersionCode?.toInt() ?: 0
+    private val currentVersionName: String = appPackageInfo?.versionName ?: "1.2.3"
     private val repository = MediaRepository(app)
     private val pipeline = FilmDevelopPipeline(app)
     private val sound = ShutterSound(app)
@@ -135,6 +142,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             permissionGranted = hasPermission(),
             exposureCount = prefs.getInt(KEY_EXPOSURE_COUNT, 0),
             showOnboarding = !prefs.getBoolean(KEY_ONBOARDING_SEEN, false),
+            showWhatsNew = prefs.getInt(KEY_WHATS_NEW_SEEN_VERSION, 0) < currentVersionCode,
+            versionName = currentVersionName,
         )
     )
     val ui: StateFlow<CameraUiState> = _ui.asStateFlow()
@@ -161,6 +170,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             }
             val state = _ui.value
             cameraController.setFixedIso(if (state.settings.fixedIso) state.settings.film.iso else null)
+            cameraController.setTapFocusEnabled(state.settings.tapFocusEnabled)
+            cameraController.setFlashMode(state.settings.flashMode)
             val notice = fixedIsoNotice(state.settings, capabilities)
             val noticeKey = "${capabilities.cameraId}:${state.settings.film.id}:${state.settings.fixedIso}"
             if (notice != null && noticeKey != lastFixedIsoNoticeKey) {
@@ -198,6 +209,14 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
                     notice = UiNotice("拍摄失败：$message", isError = true),
                 )
             }
+        }
+
+        override fun onTapFocusUnavailable(message: String) {
+            _ui.update { it.copy(notice = UiNotice(message, isError = true)) }
+        }
+
+        override fun onFlashFallback(message: String) {
+            _ui.update { it.copy(notice = UiNotice(message, isError = true)) }
         }
     }
 
@@ -339,6 +358,27 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         // Sound and capture request happen immediately on pointer-down.
         sound.playShutter(state.settings.shutterSound)
         cameraController.takePicture()
+    }
+
+    fun tapToFocus(normalizedX: Float, normalizedY: Float) {
+        val state = _ui.value
+        if (!state.settings.tapFocusEnabled || !state.cameraOpen || state.phase != CapturePhase.IDLE) return
+        if (state.capabilities?.afRegionsSupported != true) return
+        cameraController.tapToFocus(normalizedX, normalizedY)
+    }
+
+    fun cycleFlashMode() {
+        val state = _ui.value
+        if (state.isBusy) return
+        val caps = state.capabilities
+        if (caps?.flashAvailable != true) return
+        if (state.settings.fixedIso && caps.manualSensorSupported) {
+            _ui.update {
+                it.copy(notice = UiNotice("固定 ISO 开启时无法使用闪光灯，请先关闭固定 ISO。", isError = true))
+            }
+            return
+        }
+        updateSettings { it.copy(flashMode = it.flashMode.next()) }
     }
 
     private fun handleCaptureComplete(payload: CapturePayload) {
@@ -550,10 +590,13 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         val state = _ui.value
         if (state.isBusy) return
         val newSettings = transform(state.settings)
+        val fixedIsoEffective = newSettings.fixedIso && state.capabilities?.manualSensorSupported == true
+        val forcedFlashOff = fixedIsoEffective && newSettings.flashMode != FlashMode.OFF
         val settingsToSave = newSettings.copy(
             selectedFilmId = if (com.example.lucid400.model.FilmCatalog.exists(newSettings.selectedFilmId)) {
                 newSettings.selectedFilmId
             } else state.settings.selectedFilmId,
+            flashMode = if (fixedIsoEffective) FlashMode.OFF else newSettings.flashMode,
         )
         store.save(settingsToSave)
         val fixedIsoRelevant = state.settings.fixedIso != settingsToSave.fixedIso ||
@@ -561,14 +604,39 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         if (fixedIsoRelevant) {
             cameraController.setFixedIso(if (settingsToSave.fixedIso) settingsToSave.film.iso else null)
         }
+        val tapFocusRelevant = state.settings.tapFocusEnabled != settingsToSave.tapFocusEnabled
+        if (tapFocusRelevant) {
+            cameraController.setTapFocusEnabled(settingsToSave.tapFocusEnabled)
+        }
+        if (state.settings.flashMode != settingsToSave.flashMode) {
+            cameraController.setFlashMode(settingsToSave.flashMode)
+        }
+        val tapFocusNotice = if (
+            tapFocusRelevant && settingsToSave.tapFocusEnabled &&
+            state.capabilities != null && !state.capabilities.afRegionsSupported
+        ) {
+            UiNotice("当前镜头不支持点按对焦。", isError = true)
+        } else null
+        val flashConflictNotice = if (forcedFlashOff) {
+            UiNotice("固定 ISO 开启时无法使用闪光灯，已关闭闪光灯。", isError = true)
+        } else null
         val fixedNotice = if (fixedIsoRelevant) fixedIsoNotice(settingsToSave, state.capabilities) else null
         if (fixedIsoRelevant && fixedNotice != null) {
             lastFixedIsoNoticeKey = "${state.capabilities?.cameraId}:${settingsToSave.film.id}:true"
         }
+        val combinedFixedNotice = listOfNotNull(
+            fixedNotice?.message,
+            flashConflictNotice?.message,
+        ).joinToString(" ").takeIf { it.isNotBlank() }
         _ui.update {
             it.copy(
                 settings = settingsToSave,
-                notice = if (fixedIsoRelevant) fixedNotice else it.notice,
+                notice = when {
+                    tapFocusNotice != null -> tapFocusNotice
+                    fixedIsoRelevant || flashConflictNotice != null ->
+                        combinedFixedNotice?.let { message -> UiNotice(message, isError = true) } ?: it.notice
+                    else -> it.notice
+                },
             )
         }
     }
@@ -602,6 +670,11 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(showOnboarding = false) }
     }
 
+    fun dismissWhatsNew() {
+        prefs.edit().putInt(KEY_WHATS_NEW_SEEN_VERSION, currentVersionCode).apply()
+        _ui.update { it.copy(showWhatsNew = false) }
+    }
+
     fun refreshGallery() {
         viewModelScope.launch {
             val photos = withContext(Dispatchers.IO) { repository.listPhotos() }
@@ -633,5 +706,6 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         private const val TAG = "LucidViewModel"
         private const val KEY_EXPOSURE_COUNT = "exposure_count"
         private const val KEY_ONBOARDING_SEEN = "onboarding_seen"
+        private const val KEY_WHATS_NEW_SEEN_VERSION = "whats_new_seen_version"
     }
 }

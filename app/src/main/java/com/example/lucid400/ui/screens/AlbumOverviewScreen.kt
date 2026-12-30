@@ -509,7 +509,7 @@ private fun DevelopingCard(developing: DevelopingJobUi, queuedJobs: Int) {
                     Image(
                         bitmap = thumbnail.asImageBitmap(),
                         contentDescription = "正在冲洗的照片缩略图",
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {

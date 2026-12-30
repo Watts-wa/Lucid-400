@@ -3,6 +3,7 @@ package com.example.lucid400.camera
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -13,6 +14,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
@@ -22,6 +24,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import com.example.lucid400.model.FlashMode
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.pow
@@ -44,6 +47,8 @@ class CameraController(
         fun onPreviewFrame(bitmap: Bitmap)
         fun onCaptureComplete(payload: CapturePayload)
         fun onCaptureFailed(message: String)
+        fun onTapFocusUnavailable(message: String) {}
+        fun onFlashFallback(message: String) {}
     }
 
     private sealed interface PendingFrame {
@@ -73,6 +78,13 @@ class CameraController(
     private var previewSurface: Surface? = null
     private var captureSurface: Surface? = null
     private var selectedAfMode: Int = CaptureRequest.CONTROL_AF_MODE_OFF
+    private var tapFocusEnabled = false
+    private var tapAfMode: Int? = null
+    private var tapAfRegion: MeteringRectangle? = null
+    private var tapFocusResumeRunnable: Runnable? = null
+    private var activeArray: Rect? = null
+    private var maxAfRegions = 0
+    private var availableAfModes: IntArray = IntArray(0)
 
     private var capturing = false
     private var pendingFrame: PendingFrame? = null
@@ -85,10 +97,24 @@ class CameraController(
     private var manualExposureNs = 0L
     private var lastAeExposureNs = 0L
     private var lastAeIso = 0
+    private var lastAeState: Int? = null
     private var isoMin = 100
     private var isoMax = 3200
     private var exposureMinNs = 100_000L
     private var exposureMaxNs = MAX_FIXED_ISO_EXPOSURE_NS
+
+    // Flash: only AE-controlled modes are used, and every non-off shot runs the Camera2 AE
+    // precapture sequence first. Flash is never combined with manual (fixed-ISO) exposure.
+    private var flashMode: FlashMode = FlashMode.OFF
+    private var flashAvailable = false
+    private var flashAutoSupported = false
+    private var flashOnSupported = false
+    private var pendingFlashMode: FlashMode = FlashMode.OFF
+    private var flashSuppressedForCapture = false
+    private var awaitingPrecapture = false
+    private var sawPrecaptureState = false
+    private var precaptureTimeout: Runnable? = null
+    private var usedPrecaptureForShot = false
 
     // ---------------------------------------------------------------------------------------------
     // Public, thread-safe API
@@ -128,6 +154,27 @@ class CameraController(
         cameraHandler.post { setFixedIsoInternal(iso) }
     }
 
+    /** Update the user's flash preference. OFF is the default and leaves the capture path unchanged. */
+    fun setFlashMode(mode: FlashMode) {
+        if (released) return
+        cameraHandler.post { setFlashModeInternal(mode) }
+    }
+
+    /** Enables or disables tap-to-focus. Disabling restores the camera's normal AF mode. */
+    fun setTapFocusEnabled(enabled: Boolean) {
+        if (released) return
+        cameraHandler.post { setTapFocusEnabledInternal(enabled) }
+    }
+
+    /**
+     * Focus at a point given in 0..1 coordinates of the upright preview bitmap. Camera2 AF regions
+     * are expressed in sensor coordinates, so [FocusMapping] undoes the preview rotation first.
+     */
+    fun tapToFocus(normalizedX: Float, normalizedY: Float) {
+        if (released) return
+        cameraHandler.post { tapToFocusInternal(normalizedX, normalizedY) }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Opening / session configuration
     // ---------------------------------------------------------------------------------------------
@@ -161,9 +208,18 @@ class CameraController(
         manualExposureNs = 0L
         lastAeExposureNs = 0L
         lastAeIso = 0
-        selectedAfMode = chooseAfMode(
-            runCatching { manager.getCameraCharacteristics(cameraId) }.getOrNull()
-        )
+        lastAeState = null
+        val chars = runCatching { manager.getCameraCharacteristics(cameraId) }.getOrNull()
+        selectedAfMode = chooseAfMode(chars)
+        availableAfModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        tapAfMode = chooseTapAfMode(availableAfModes)
+        tapAfRegion = null
+        activeArray = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        maxAfRegions = chars?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        flashAvailable = chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        val aeModes = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: IntArray(0)
+        flashAutoSupported = aeModes.contains(CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+        flashOnSupported = aeModes.contains(CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
         post { listener.onCameraOpening(cameraId) }
         try {
             manager.openCamera(cameraId, deviceCallback(generation), cameraHandler)
@@ -284,18 +340,44 @@ class CameraController(
         }
     }
 
-    private fun buildPreviewRequest(camera: CameraDevice, surface: Surface, sel: CameraSelection): CaptureRequest {
+    private fun buildPreviewRequest(
+        camera: CameraDevice,
+        surface: Surface,
+        sel: CameraSelection,
+        afTriggerStart: Boolean = false,
+        aePrecaptureTrigger: Int? = null,
+    ): CaptureRequest {
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         builder.addTarget(surface)
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.trySet(CaptureRequest.CONTROL_AF_MODE, if (selectedAfMode != CaptureRequest.CONTROL_AF_MODE_OFF) selectedAfMode else CaptureRequest.CONTROL_AF_MODE_OFF)
+        val tappedMode = tapAfMode
+        val tappedRegion = tapAfRegion
+        val tapAfActive = tapFocusEnabled && tappedMode != null && tappedRegion != null
+        if (tapAfActive) {
+            builder.trySet(CaptureRequest.CONTROL_AF_MODE, tappedMode!!)
+            builder.trySet(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tappedRegion!!))
+            builder.trySet(
+                CaptureRequest.CONTROL_AF_TRIGGER,
+                if (afTriggerStart) CaptureRequest.CONTROL_AF_TRIGGER_START
+                else CaptureRequest.CONTROL_AF_TRIGGER_IDLE,
+            )
+        } else {
+            builder.trySet(CaptureRequest.CONTROL_AF_MODE, selectedAfMode)
+        }
         val fixedIso = activeFixedIso
+        val flash = effectiveFlashMode()
         if (fixedIso != null && manualExposureNs > 0L) {
             builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             builder.trySet(CaptureRequest.SENSOR_SENSITIVITY, fixedIso)
             builder.trySet(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
+        } else if (flash != FlashMode.OFF) {
+            builder.trySet(CaptureRequest.CONTROL_AE_MODE, flashAeMode(flash))
+            builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
         } else {
             builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        }
+        if (aePrecaptureTrigger != null) {
+            builder.trySet(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, aePrecaptureTrigger)
         }
         builder.trySet(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         if (sel.capabilities.cfaArrangement >= 0 && sel.rawFormat != null) {
@@ -305,16 +387,31 @@ class CameraController(
         return builder.build()
     }
 
-    private fun buildStillRequest(camera: CameraDevice, sel: CameraSelection): CaptureRequest {
+    private fun buildStillRequest(
+        camera: CameraDevice,
+        sel: CameraSelection,
+        flashForShot: FlashMode,
+    ): CaptureRequest {
         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         builder.addTarget(captureSurface ?: error("缺少拍照输出 Surface"))
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.trySet(CaptureRequest.CONTROL_AF_MODE, selectedAfMode)
+        val tappedMode = tapAfMode
+        val tappedRegion = tapAfRegion
+        if (tapFocusEnabled && tappedMode != null && tappedRegion != null) {
+            builder.trySet(CaptureRequest.CONTROL_AF_MODE, tappedMode)
+            builder.trySet(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tappedRegion))
+            builder.trySet(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        } else {
+            builder.trySet(CaptureRequest.CONTROL_AF_MODE, selectedAfMode)
+        }
         val fixedIso = activeFixedIso
         if (fixedIso != null && manualExposureNs > 0L) {
             builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             builder.trySet(CaptureRequest.SENSOR_SENSITIVITY, fixedIso)
             builder.trySet(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
+        } else if (flashForShot != FlashMode.OFF) {
+            builder.trySet(CaptureRequest.CONTROL_AE_MODE, flashAeMode(flashForShot))
+            builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
         } else {
             builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         }
@@ -404,6 +501,110 @@ class CameraController(
         restartPreviewIfActive()
     }
 
+    private fun setFlashModeInternal(mode: FlashMode) {
+        if (flashMode == mode) return
+        flashMode = mode
+        if (!capturing) restartPreviewIfActive()
+    }
+
+    /**
+     * Flash is only used when the camera has an LED and AE is available. Manual fixed-ISO exposure
+     * owns CONTROL_AE_MODE (OFF), so flash modes are intentionally disabled in that mode.
+     */
+    private fun effectiveFlashMode(): FlashMode {
+        return FlashPolicy.effective(
+            requested = flashMode,
+            flashAvailable = flashAvailable,
+            autoSupported = flashAutoSupported,
+            onSupported = flashOnSupported,
+            fixedIsoActive = activeFixedIso != null,
+            suppressed = flashSuppressedForCapture,
+        )
+    }
+
+    private fun flashAeMode(mode: FlashMode): Int = when (mode) {
+        FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+        FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+        FlashMode.OFF -> CaptureRequest.CONTROL_AE_MODE_ON
+    }
+
+    private fun setTapFocusEnabledInternal(enabled: Boolean) {
+        if (tapFocusEnabled == enabled) return
+        tapFocusEnabled = enabled
+        if (!enabled) {
+            cancelTapFocusResume()
+            tapAfRegion = null
+            restartPreviewIfActive()
+        }
+    }
+
+    private fun tapToFocusInternal(normalizedX: Float, normalizedY: Float) {
+        if (!tapFocusEnabled || capturing) return
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+        val sel = selection ?: return
+        val active = activeArray
+        val mode = tapAfMode ?: chooseTapAfMode(availableAfModes)
+        if (mode == null || active == null || maxAfRegions <= 0) {
+            post { listener.onTapFocusUnavailable("当前镜头不支持点按对焦") }
+            return
+        }
+        tapAfMode = mode
+        val region = FocusMapping.focusRegion(
+            nx = normalizedX,
+            ny = normalizedY,
+            sensorOrientation = sel.capabilities.sensorOrientation,
+            activeLeft = active.left,
+            activeTop = active.top,
+            activeWidth = active.width(),
+            activeHeight = active.height(),
+        )
+        tapAfRegion = MeteringRectangle(region[0], region[1], region[2] - region[0], region[3] - region[1], 1000)
+        try {
+            // Trigger one AF scan, then continue the preview with the tapped mode/region and the
+            // trigger back at IDLE. The lens holds the chosen point for a few seconds, then the
+            // delayed resume call below returns the session to continuous autofocus.
+            val triggerRequest = buildPreviewRequest(camera, surface, sel, afTriggerStart = true)
+            session.capture(triggerRequest, previewCaptureCallback, cameraHandler)
+            restartPreviewIfActive()
+            // Keep the tapped focus distance long enough for composing a shot, then blend back into
+            // continuous autofocus, matching the tap-to-focus behaviour of a regular phone camera.
+            scheduleTapFocusResume()
+        } catch (t: Throwable) {
+            Log.w(TAG, "tap-to-focus failed", t)
+            tapAfRegion = null
+            restartPreviewIfActive()
+            post { listener.onTapFocusUnavailable("这个镜头暂时无法在该位置对焦") }
+        }
+    }
+
+    private fun scheduleTapFocusResume() {
+        cancelTapFocusResume()
+        val runnable = Runnable {
+            tapFocusResumeRunnable = null
+            resumeContinuousFocusInternal()
+        }
+        tapFocusResumeRunnable = runnable
+        cameraHandler.postDelayed(runnable, TAP_FOCUS_RESUME_MS)
+    }
+
+    private fun cancelTapFocusResume() {
+        tapFocusResumeRunnable?.let { cameraHandler.removeCallbacks(it) }
+        tapFocusResumeRunnable = null
+    }
+
+    private fun resumeContinuousFocusInternal() {
+        if (!tapFocusEnabled) return
+        if (capturing) {
+            scheduleTapFocusResume()
+            return
+        }
+        Log.d(TAG, "tap-to-focus: returning to continuous autofocus")
+        tapAfRegion = null
+        restartPreviewIfActive()
+    }
+
     private fun prepareFixedIsoForSession() {
         val target = desiredFixedIso
         val caps = selection?.capabilities
@@ -460,12 +661,28 @@ class CameraController(
             result: TotalCaptureResult,
         ) {
             // Remember the last automatic exposure so switching to fixed ISO starts close to correct.
+            lastAeState = result.get(CaptureResult.CONTROL_AE_STATE)
             if (activeFixedIso == null) {
                 val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
                 if (exposure != null && exposure > 0L && iso != null && iso > 0) {
                     lastAeExposureNs = exposure
                     lastAeIso = iso
+                }
+            }
+            if (awaitingPrecapture) {
+                when (val aeState = result.get(CaptureResult.CONTROL_AE_STATE)) {
+                    null -> completePrecaptureAndCapture()
+                    CaptureResult.CONTROL_AE_STATE_PRECAPTURE -> sawPrecaptureState = true
+                    CaptureResult.CONTROL_AE_STATE_CONVERGED,
+                    CaptureResult.CONTROL_AE_STATE_LOCKED,
+                    CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED -> {
+                        if (sawPrecaptureState ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                        ) {
+                            completePrecaptureAndCapture()
+                        }
+                    }
                 }
             }
         }
@@ -477,27 +694,142 @@ class CameraController(
 
     private fun takePictureInternal() {
         if (released) return
-        val camera = cameraDevice
-        val session = captureSession
-        val sel = selection
-        if (camera == null || session == null || sel == null) {
-            post { listener.onCaptureFailed("相机尚未就绪") }
-            return
-        }
         if (capturing) return
         capturing = true
         pendingFrame = null
         pendingResult = null
+        usedPrecaptureForShot = false
+
+        val flashForShot = effectiveFlashMode()
+        // AUTO only needs the pre-flash metering sequence when AE reports that the scene is too
+        // dark without flash. ON always runs it. This mirrors the standard Camera2 flash flow.
+        val needsPrecapture = FlashPolicy.needsPrecapture(
+            mode = flashForShot,
+            flashRequired = lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED,
+        )
+        if (flashForShot == FlashMode.OFF || !needsPrecapture) {
+            submitStillCapture(flashForShot)
+            return
+        }
+        val camera = cameraDevice
+        val session = captureSession
+        val surface = previewSurface
+        val sel = selection
+        if (camera == null || session == null || surface == null || sel == null) {
+            failCapture("相机尚未就绪")
+            return
+        }
+        pendingFlashMode = flashForShot
+        startFlashPrecapture(camera, session, surface, sel)
+    }
+
+    /** Runs Camera2's AE precapture sequence on the preview session before a flash still. */
+    private fun startFlashPrecapture(
+        camera: CameraDevice,
+        session: CameraCaptureSession,
+        surface: Surface,
+        sel: CameraSelection,
+    ) {
+        awaitingPrecapture = true
+        sawPrecaptureState = false
+        cancelPrecaptureTimeout()
+        val timeout = Runnable {
+            if (!awaitingPrecapture) return@Runnable
+            awaitingPrecapture = false
+            precaptureTimeout = null
+            Log.w(TAG, "flash precapture timed out; this shot will use normal exposure")
+            fallbackToNonFlashCapture()
+        }
+        precaptureTimeout = timeout
+        cameraHandler.postDelayed(timeout, AE_PRECAPTURE_TIMEOUT_MS)
         try {
-            val request = buildStillRequest(camera, sel)
+            val trigger = buildPreviewRequest(
+                camera = camera,
+                surface = surface,
+                sel = sel,
+                aePrecaptureTrigger = CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
+            )
+            session.capture(trigger, previewCaptureCallback, cameraHandler)
+        } catch (t: Throwable) {
+            Log.w(TAG, "flash precapture trigger failed", t)
+            awaitingPrecapture = false
+            cancelPrecaptureTimeout()
+            fallbackToNonFlashCapture()
+        }
+    }
+
+    private fun completePrecaptureAndCapture() {
+        if (!awaitingPrecapture) return
+        awaitingPrecapture = false
+        cancelPrecaptureTimeout()
+        usedPrecaptureForShot = true
+        submitStillCapture(pendingFlashMode)
+    }
+
+    private fun fallbackToNonFlashCapture() {
+        flashSuppressedForCapture = true
+        pendingFlashMode = FlashMode.OFF
+        usedPrecaptureForShot = false
+        restartPreviewIfActive()
+        post { listener.onFlashFallback("闪光灯未就绪，这张照片将不使用闪光灯。") }
+        submitStillCapture(FlashMode.OFF)
+    }
+
+    private fun submitStillCapture(flashForShot: FlashMode) {
+        val camera = cameraDevice
+        val session = captureSession
+        val sel = selection
+        if (camera == null || session == null || sel == null) {
+            failCapture("相机尚未就绪")
+            return
+        }
+        try {
+            val request = buildStillRequest(camera, sel, flashForShot)
             session.capture(request, captureCallback, cameraHandler)
         } catch (e: Exception) {
-            capturing = false
-            pendingFrame = null
-            pendingResult = null
             Log.e(TAG, "capture failed", e)
-            post { listener.onCaptureFailed("无法触发快门：${e.message ?: e.javaClass.simpleName}") }
+            failCapture("无法触发快门：${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    private fun finishFlashCaptureState() {
+        awaitingPrecapture = false
+        cancelPrecaptureTimeout()
+        val needsReset = usedPrecaptureForShot
+        usedPrecaptureForShot = false
+        pendingFlashMode = FlashMode.OFF
+        if (needsReset) {
+            resetAePrecapture()
+        }
+        if (flashSuppressedForCapture) {
+            flashSuppressedForCapture = false
+            restartPreviewIfActive()
+        }
+    }
+
+    private fun resetAePrecapture() {
+        val camera = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = previewSurface ?: return
+        val sel = selection ?: return
+        try {
+            val cancel = buildPreviewRequest(
+                camera = camera,
+                surface = surface,
+                sel = sel,
+                aePrecaptureTrigger = CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL,
+            )
+            session.capture(cancel, null, cameraHandler)
+            restartPreviewIfActive()
+        } catch (t: Throwable) {
+            Log.w(TAG, "flash precapture reset failed", t)
+            restartPreviewIfActive()
+        }
+    }
+
+    private fun cancelPrecaptureTimeout() {
+        precaptureTimeout?.let { cameraHandler.removeCallbacks(it) }
+        precaptureTimeout = null
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -565,6 +897,7 @@ class CameraController(
         capturing = false
         pendingFrame = null
         pendingResult = null
+        finishFlashCaptureState()
         val payload: CapturePayload = when (frame) {
             is PendingFrame.Raw -> RawCapturePayload(
                 width = frame.decoded.width,
@@ -602,6 +935,7 @@ class CameraController(
         capturing = false
         pendingFrame = null
         pendingResult = null
+        finishFlashCaptureState()
         post { listener.onCaptureFailed(message) }
     }
 
@@ -619,6 +953,22 @@ class CameraController(
         manualExposureNs = 0L
         lastAeExposureNs = 0L
         lastAeIso = 0
+        lastAeState = null
+        tapAfMode = null
+        tapAfRegion = null
+        cancelTapFocusResume()
+        awaitingPrecapture = false
+        usedPrecaptureForShot = false
+        pendingFlashMode = FlashMode.OFF
+        flashSuppressedForCapture = false
+        sawPrecaptureState = false
+        cancelPrecaptureTimeout()
+        flashAvailable = false
+        flashAutoSupported = false
+        flashOnSupported = false
+        activeArray = null
+        maxAfRegions = 0
+        availableAfModes = IntArray(0)
         val hadSession = captureSession != null || cameraDevice != null
         captureSession?.let { session -> runCatching { session.stopRepeating() }; runCatching { session.close() } }
         captureSession = null
@@ -644,6 +994,16 @@ class CameraController(
             modes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
             else -> CaptureRequest.CONTROL_AF_MODE_OFF
         }
+    }
+
+    private fun chooseTapAfMode(modes: IntArray): Int? = when {
+        modes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) -> CaptureRequest.CONTROL_AF_MODE_AUTO
+        modes.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) -> CaptureRequest.CONTROL_AF_MODE_MACRO
+        modes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        modes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        else -> null
     }
 
     private fun cameraErrorMessage(error: Int): String = when (error) {
@@ -682,5 +1042,7 @@ class CameraController(
         private const val START_FIXED_ISO_EXPOSURE_NS = 10_000_000L
         private const val TARGET_PREVIEW_LUMA = 112f
         private const val METERING_GAIN = 0.42
+        private const val TAP_FOCUS_RESUME_MS = 3_000L
+        private const val AE_PRECAPTURE_TIMEOUT_MS = 2_000L
     }
 }

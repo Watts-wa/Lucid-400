@@ -1,8 +1,8 @@
 # 把 Lucid 400 发布到 GitHub
 
-目标：把干净的工程推到 GitHub，并用已签名的 1.2.2 Release APK 创建 `v1.2.2`。
+目标：把干净的工程推到 GitHub，并用已签名的 1.2.3 Release APK 创建 `v1.2.3`。
 
-**1.2.2 是首个公开版本**，此前的 1.0–1.2.1 均为内部开发版本，未对外发布，不需要为它们保留仓库、tag 或旧签名兼容。从本次开始，后续每个版本都必须继续使用同一把发布签名密钥。
+**1.2.2 是首个公开版本**。从 1.2.2 开始，后续每个版本（包括当前 1.2.3）都必须继续使用同一把发布签名密钥。
 
 ## 1. 上传前检查
 
@@ -37,12 +37,12 @@ git check-ignore -v keystore.properties "*.jks" local.properties app/build
 app\build\outputs\apk\release\app-release.apk
 ```
 
-建议复制一份到 `release\lucid400-1.2.2.apk`，这个目录也被 Git 忽略：
+建议复制一份到 `release\lucid400-1.2.3.apk`，这个目录也被 Git 忽略：
 
 ```powershell
 New-Item -ItemType Directory -Force .\release | Out-Null
 Copy-Item .\app\build\outputs\apk\release\app-release.apk `
-  .\release\lucid400-1.2.2.apk
+  .\release\lucid400-1.2.3.apk
 ```
 
 `app-debug.apk` 只是调试/自用包，不建议挂到正式 Release。  
@@ -55,14 +55,14 @@ Debug 与 Release 使用相同的 `applicationId`，但 debug 使用调试签名
 ```powershell
 git init -b main
 git add .
-git commit -m "Release Lucid 400 1.2.2"
+git commit -m "Release Lucid 400 1.2.3"
 ```
 
 如果已经关联 GitHub：
 
 ```powershell
 git add .
-git commit -m "Release Lucid 400 1.2.2"
+git commit -m "Release Lucid 400 1.2.3"
 git push
 ```
 
@@ -79,8 +79,8 @@ git push -u origin main
 ## 4. 打 tag
 
 ```powershell
-git tag -a v1.2.2 -m "Lucid 400 1.2.2"
-git push origin v1.2.2
+git tag -a v1.2.3 -m "Lucid 400 1.2.3"
+git push origin v1.2.3
 ```
 
 ## 5. 创建 GitHub Release
@@ -88,10 +88,10 @@ git push origin v1.2.2
 ### 方式 A：网页
 
 1. 打开仓库首页，进入 **Releases → Draft a new release**。
-2. Tag 选择或新建 `v1.2.2`。
-3. Release title 填 `Lucid 400 1.2.2`。
-4. 正文复制 [RELEASE_NOTES_1.2.2.md](RELEASE_NOTES_1.2.2.md)。
-5. 上传 `release\lucid400-1.2.2.apk`。
+2. Tag 选择或新建 `v1.2.3`。
+3. Release title 填 `Lucid 400 1.2.3`。
+4. 正文复制 [RELEASE_NOTES_1.2.3.md](RELEASE_NOTES_1.2.3.md)。
+5. 上传 `release\lucid400-1.2.3.apk`。
 6. 确认不是把 `keystore.properties`、`.jks` 或 debug 包误挂上去，然后发布。
 
 ### 方式 B：GitHub CLI
@@ -99,24 +99,25 @@ git push origin v1.2.2
 如果安装了 `gh` 并已登录：
 
 ```powershell
-gh release create v1.2.2 `
-  ".\release\lucid400-1.2.2.apk" `
-  --title "Lucid 400 1.2.2" `
-  --notes-file ".\docs\RELEASE_NOTES_1.2.2.md"
+gh release create v1.2.3 `
+  ".\release\lucid400-1.2.3.apk" `
+  --title "Lucid 400 1.2.3" `
+  --notes-file ".\docs\RELEASE_NOTES_1.2.3.md"
 ```
 
 ## 6. Release 正文与更新日志
 
-- GitHub Release 正文：[RELEASE_NOTES_1.2.2.md](RELEASE_NOTES_1.2.2.md)
+- GitHub Release 正文：[RELEASE_NOTES_1.2.3.md](RELEASE_NOTES_1.2.3.md)
 - 更新记录：[CHANGELOG.md](../CHANGELOG.md)
 - 签名步骤：[SIGNING.md](SIGNING.md)
 - 项目主页与功能说明：[README.md](../README.md)
 
 ## 7. 发布后自检
 
-- Release 里的 APK 能安装，版本显示 `1.2.2`，应用名为 `Lucid 400`。
+- Release 里的 APK 能安装，版本显示 `1.2.3`，应用名为 `Lucid 400`。
 - 记录本次 APK 的签名证书指纹（`apksigner verify --print-certs`）；后续版本的证书指纹必须与本次保持一致。
-- 关于页显示 `v1.2.2` 与开发者 Watts。
-- 水印默认仍是 `LUCID 400`，不会自动写入开发者姓名；只有用户在「签名名字」里填写后才会使用自定义名字。
+- 关于页显示 `v1.2.3` 与 GitHub 项目入口。
+- 全新安装默认使用 Gold 200、3:2、纯日期日期戳，`保存原始 RAW (DNG)`、点按对焦与闪光灯默认关闭。
 - 首次冷启动默认使用识别出的主摄。
 - 全新安装后首次进入取景器（授予相机权限后）会弹出「第一次使用」提示，点击「知道了，开始拍摄」后冷启动不再出现。
+- 安装或升级到 1.2.3 后首次进入会弹出「本次更新」窗口；关闭后冷启动不再出现。全新安装应先看到「第一次使用」，关闭后再看到「本次更新」。

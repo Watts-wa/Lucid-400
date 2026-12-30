@@ -1,6 +1,6 @@
 # Lucid 400 发布签名指南
 
-这份说明适用于把 **1.2.2** 及后续版本上传到 GitHub Releases 或应用商店。  
+这份说明适用于把 **1.2.3** 及后续版本上传到 GitHub Releases 或应用商店。  
 正式发布前，请使用**你自己的发布私钥**签名；仓库里不会包含、也不应该提交任何私钥或密码。
 
 1.2.2 是 Lucid 400 的首个公开版本，不需要兼容此前内部版本使用的任何测试签名；请把本次使用的发布密钥妥善保存，后续更新必须继续使用同一把密钥。
@@ -25,12 +25,12 @@ keytool -version
 
 ## 2. 只创建一次发布密钥
 
-建议把密钥放在**工程目录之外**，例如 `C:\Users\Watts\keys\`，并单独备份。  
+建议把密钥放在**工程目录之外**，例如 `C:\Users\you\keys\`，并单独备份。  
 下面的命令会生成一个 RSA 4096 位、有效期约 27 年的发布密钥：
 
 ```powershell
 keytool -genkeypair -v `
-  -keystore "C:\Users\Watts\keys\lucid400-release.jks" `
+  -keystore "C:\Users\you\keys\lucid400-release.jks" `
   -alias lucid400 `
   -keyalg RSA -keysize 4096 -validity 10000
 ```
@@ -42,7 +42,7 @@ keytool -genkeypair -v `
 
 ```powershell
 keytool -list -v `
-  -keystore "C:\Users\Watts\keys\lucid400-release.jks" `
+  -keystore "C:\Users\you\keys\lucid400-release.jks" `
   -alias lucid400
 ```
 
@@ -61,7 +61,7 @@ notepad .\keystore.properties
 填写为：
 
 ```properties
-storeFile=C:/Users/Watts/keys/lucid400-release.jks
+storeFile=C:/Users/you/keys/lucid400-release.jks
 storePassword=你的密钥库口令
 keyAlias=lucid400
 keyPassword=你的密钥口令
@@ -122,9 +122,9 @@ Number of signers: 1
 $apksigner = "$env:ANDROID_HOME\build-tools\36.0.0\apksigner.bat"
 
 & $apksigner sign `
-  --ks "C:\Users\Watts\keys\lucid400-release.jks" `
+  --ks "C:\Users\you\keys\lucid400-release.jks" `
   --ks-key-alias lucid400 `
-  --out ".\release\lucid400-1.2.2.apk" `
+  --out ".\release\lucid400-1.2.3.apk" `
   ".\app\build\outputs\apk\release\app-release-unsigned.apk"
 ```
 

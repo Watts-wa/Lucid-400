@@ -3,6 +3,8 @@ package com.example.lucid400.ui.screens
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -14,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,9 +51,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,6 +72,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
@@ -81,16 +87,21 @@ import com.example.lucid400.MAX_PENDING_FRAMES
 import com.example.lucid400.UiNotice
 import com.example.lucid400.camera.CameraPipeline
 import com.example.lucid400.camera.LensOption
+import com.example.lucid400.camera.LensIconKind
+import com.example.lucid400.camera.lensIconKind
 import com.example.lucid400.film.FilmMath
 import com.example.lucid400.model.FilmStock
+import com.example.lucid400.model.FlashMode
 import com.example.lucid400.model.SettingsState
 import com.example.lucid400.ui.components.AlbumButton
 import com.example.lucid400.ui.components.FilmCanisterIcon
 import com.example.lucid400.ui.components.FilmPickerDialog
 import com.example.lucid400.ui.components.FirstRunNotice
+import com.example.lucid400.ui.components.FlashModeButton
 import com.example.lucid400.ui.components.LensButton
 import com.example.lucid400.ui.components.LensQuickPicker
 import com.example.lucid400.ui.components.ShutterButton
+import com.example.lucid400.ui.components.WhatsNewNotice
 import com.example.lucid400.ui.theme.Amber
 import com.example.lucid400.ui.theme.ConsolasStyle
 import com.example.lucid400.ui.theme.ErrorRed
@@ -100,7 +111,9 @@ import com.example.lucid400.ui.theme.Moss
 import com.example.lucid400.ui.theme.Paper
 import com.example.lucid400.ui.theme.PaperDim
 import com.example.lucid400.ui.theme.Warning
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -116,6 +129,9 @@ fun CameraScreen(
     onDismissNotice: () -> Unit,
     onRetryCamera: () -> Unit,
     onDismissOnboarding: () -> Unit,
+    onDismissWhatsNew: () -> Unit,
+    onTapFocus: (Float, Float) -> Unit,
+    onCycleFlash: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -156,6 +172,14 @@ fun CameraScreen(
             val shutterEnabled = ui.canShoot
             val albumEnabled = !isBusy
             val lensEnabled = !isBusy && ui.lenses.isNotEmpty()
+            val flashAvailable = ui.capabilities?.flashAvailable == true
+            val flashUsable = flashAvailable && !fixedIsoActive
+            val effectiveFlashMode = if (flashUsable) ui.settings.flashMode else FlashMode.OFF
+            val flashDescription = when {
+                !flashAvailable -> "当前镜头不支持闪光灯"
+                fixedIsoActive -> "固定 ISO 开启时无法使用闪光灯"
+                else -> "闪光灯：${ui.settings.flashMode.label}，点按切换"
+            }
 
             Column(
                 modifier = Modifier
@@ -205,6 +229,7 @@ fun CameraScreen(
                             previewFlow = previewFlow,
                             previewColorFilter = previewColorFilter,
                             onRetryCamera = onRetryCamera,
+                            onTapFocus = onTapFocus,
                             modifier = Modifier
                                 .width(boxW)
                                 .height(boxH),
@@ -302,10 +327,25 @@ fun CameraScreen(
                             },
                         )
                     }
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
                         LensButton(
                             enabled = lensEnabled,
                             onClick = { showLensPicker = true },
+                            lensKind = ui.lenses
+                                .firstOrNull { it.cameraId == ui.capabilities?.cameraId }
+                                ?.let(::lensIconKind)
+                                ?: LensIconKind.MAIN,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        FlashModeButton(
+                            mode = effectiveFlashMode,
+                            enabled = flashUsable && !isBusy,
+                            description = flashDescription,
+                            onClick = onCycleFlash,
                         )
                     }
                 }
@@ -349,8 +389,12 @@ fun CameraScreen(
         )
     }
 
-    if (ui.showOnboarding && ui.permissionGranted) {
-        FirstRunNotice(onDismiss = onDismissOnboarding)
+    if (ui.permissionGranted) {
+        if (ui.showOnboarding) {
+            FirstRunNotice(onDismiss = onDismissOnboarding)
+        } else if (ui.showWhatsNew) {
+            WhatsNewNotice(versionName = ui.versionName, onDismiss = onDismissWhatsNew)
+        }
     }
 
 }
@@ -539,6 +583,7 @@ private fun Viewfinder(
     previewFlow: StateFlow<Bitmap?>,
     previewColorFilter: ColorFilter,
     onRetryCamera: () -> Unit,
+    onTapFocus: (Float, Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(24.dp)
@@ -563,6 +608,7 @@ private fun Viewfinder(
             previewFlow = previewFlow,
             previewColorFilter = previewColorFilter,
             onRetryCamera = onRetryCamera,
+            onTapFocus = onTapFocus,
         )
 
         // A still capture is only a short camera operation. Developing happens off-screen in the
@@ -601,26 +647,111 @@ private fun Viewfinder(
     }
 }
 
+private data class FocusMarker(val id: Int, val center: Offset)
+
 @Composable
-private fun BoxScope.ViewfinderPreviewLayer(
+private fun ViewfinderPreviewLayer(
     ui: CameraUiState,
     previewFlow: StateFlow<Bitmap?>,
     previewColorFilter: ColorFilter,
     onRetryCamera: () -> Unit,
+    onTapFocus: (Float, Float) -> Unit,
 ) {
     val preview by previewFlow.collectAsStateWithLifecycle()
-    if (ui.cameraOpen && preview != null) {
-        Image(
-            bitmap = preview!!.asImageBitmap(),
-            contentDescription = "相机实时取景画面",
-            contentScale = ContentScale.Crop,
-            colorFilter = previewColorFilter,
-            modifier = Modifier.fillMaxSize(),
-        )
-    } else {
-        ViewfinderPlaceholder(ui = ui, onRetryCamera = onRetryCamera)
+    val focusSupported = ui.settings.tapFocusEnabled && ui.capabilities?.afRegionsSupported == true
+    val focusEnabled = focusSupported && ui.cameraOpen && ui.phase == CapturePhase.IDLE && preview != null
+    val latestPreview by rememberUpdatedState(preview)
+    val latestTapHandler by rememberUpdatedState(onTapFocus)
+    var marker by remember { mutableStateOf<FocusMarker?>(null) }
+    var markerSequence by remember { mutableStateOf(0) }
+
+    LaunchedEffect(focusSupported) {
+        if (!focusSupported) marker = null
+    }
+    LaunchedEffect(marker?.id) {
+        val markerId = marker?.id ?: return@LaunchedEffect
+        delay(1150)
+        if (marker?.id == markerId) marker = null
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (ui.cameraOpen && preview != null) {
+            Image(
+                bitmap = preview!!.asImageBitmap(),
+                contentDescription = "相机实时取景画面",
+                contentScale = ContentScale.Crop,
+                colorFilter = previewColorFilter,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(focusEnabled) {
+                        if (!focusEnabled) return@pointerInput
+                        detectTapGestures { tap ->
+                            val image = latestPreview ?: return@detectTapGestures
+                            if (image.width <= 0 || image.height <= 0) return@detectTapGestures
+                            // The preview is drawn with ContentScale.Crop. Undo that crop so the
+                            // normalized point belongs to the bitmap that Camera2 produced.
+                            val scale = max(
+                                size.width / image.width.toFloat(),
+                                size.height / image.height.toFloat(),
+                            )
+                            val drawWidth = image.width * scale
+                            val drawHeight = image.height * scale
+                            val originX = (size.width - drawWidth) / 2f
+                            val originY = (size.height - drawHeight) / 2f
+                            val nx = ((tap.x - originX) / drawWidth).coerceIn(0f, 1f)
+                            val ny = ((tap.y - originY) / drawHeight).coerceIn(0f, 1f)
+                            markerSequence += 1
+                            marker = FocusMarker(markerSequence, tap)
+                            latestTapHandler(nx, ny)
+                        }
+                    },
+            )
+        } else {
+            ViewfinderPlaceholder(ui = ui, onRetryCamera = onRetryCamera)
+        }
+        marker?.let { current -> FocusReticle(current) }
+    }
+}
+
+/**
+ * A short-lived focus box. It only visualises where the user tapped; no exposure or metering
+ * controls are attached to it.
+ */
+@Composable
+private fun FocusReticle(marker: FocusMarker) {
+    val alpha = remember { Animatable(1f) }
+    val scale = remember { Animatable(1.14f) }
+    LaunchedEffect(marker.id) {
+        alpha.snapTo(1f)
+        scale.snapTo(1.14f)
+        scale.animateTo(1f, tween(160))
+        delay(700)
+        alpha.animateTo(0f, tween(220))
+    }
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val half = 25.dp.toPx() * scale.value
+        val arm = 10.dp.toPx()
+        val stroke = 1.8.dp.toPx()
+        val c = marker.center
+        val color = Color(0xFFF6ECDD).copy(alpha = alpha.value)
+        val shadow = Color.Black.copy(alpha = 0.42f * alpha.value)
+        fun corner(signX: Float, signY: Float, lineColor: Color, width: Float) {
+            val x = c.x + signX * half
+            val y = c.y + signY * half
+            drawLine(lineColor, Offset(x, y), Offset(x - signX * arm, y), width, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(x, y), Offset(x, y - signY * arm), width, cap = StrokeCap.Round)
+        }
+        for (sx in listOf(-1f, 1f)) {
+            for (sy in listOf(-1f, 1f)) {
+                corner(sx, sy, shadow, stroke * 2.2f)
+            }
+        }
+        for (sx in listOf(-1f, 1f)) {
+            for (sy in listOf(-1f, 1f)) {
+                corner(sx, sy, color, stroke)
+            }
+        }
+    }
 }
 
 @Composable

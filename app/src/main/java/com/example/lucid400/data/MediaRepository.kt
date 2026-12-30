@@ -165,7 +165,7 @@ class MediaRepository(context: Context) {
             val time = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(capturedAt))
             exif.setAttribute(ExifInterface.TAG_MAKE, "Lucid")
             exif.setAttribute(ExifInterface.TAG_MODEL, "Lucid 400")
-            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lucid 400 1.2.2")
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lucid 400 1.2.3")
             exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, metadataJson)
             exif.setAttribute(ExifInterface.TAG_ARTIST, "Lucid 400 open-source project")
             exif.setAttribute(ExifInterface.TAG_DATETIME, time)

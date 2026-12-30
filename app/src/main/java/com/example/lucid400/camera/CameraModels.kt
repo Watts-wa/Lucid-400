@@ -44,6 +44,10 @@ data class DeviceCapabilities(
     val isoMin: Int = 0,
     val isoMax: Int = 0,
     val manualSensorSupported: Boolean = false,
+    /** Hardware LED flash reported for this camera. */
+    val flashAvailable: Boolean = false,
+    /** True when Camera2 accepts AF regions and at least one autofocus mode besides OFF. */
+    val afRegionsSupported: Boolean = false,
     val isFrontFacing: Boolean = false,
     val rawFormatsAvailable: List<String>,
     val rawCapabilityFlag: Boolean,

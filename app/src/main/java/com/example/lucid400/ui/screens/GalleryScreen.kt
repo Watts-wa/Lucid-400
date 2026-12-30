@@ -1,11 +1,16 @@
 package com.example.lucid400.ui.screens
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -67,6 +73,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,6 +81,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.example.lucid400.data.MediaRepository
 import com.example.lucid400.data.PhotoRecord
 import com.example.lucid400.model.FilmCatalog
@@ -103,6 +113,9 @@ fun GalleryScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val activity = remember(context) { context.findActivity() }
+    var chromeVisible by remember { mutableStateOf(true) }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -121,96 +134,140 @@ fun GalleryScreen(
             }
         }
 
+        // Single-tap fullscreen mode: hide both the app chrome and the system bars. Tapping the
+        // photo again (or leaving this screen) restores them.
+        DisposableEffect(chromeVisible, activity, view) {
+            activity?.let {
+                val controller = WindowCompat.getInsetsController(it.window, view)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (chromeVisible) {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            onDispose { }
+        }
+        DisposableEffect(activity, view) {
+            onDispose {
+                activity?.let {
+                    WindowCompat.getInsetsController(it.window, view)
+                        .show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
             pageSpacing = 12.dp,
         ) { page ->
             val photo = photos.getOrNull(page) ?: return@HorizontalPager
-            GalleryPage(photo = photo, context = context)
-        }
-
-        // Top gradient + back / counter.
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Black.copy(alpha = 0.92f), Color.Black.copy(alpha = 0.45f), Color.Transparent)
-                    )
-                )
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x661A1815))
-                    .border(1.dp, GlassLight, CircleShape)
-                    .clickable(onClickLabel = "返回相册", onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ArrowBack,
-                    contentDescription = "返回相册",
-                    tint = Paper,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "LUCID CONTACTS",
-                    color = Amber,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
-                    letterSpacing = 1.5.sp,
-                )
-                Text(
-                    text = "底片册",
-                    color = Paper,
-                    fontFamily = FontFamily.Serif,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 22.sp,
-                    lineHeight = 25.sp,
-                )
-            }
-            Text(
-                text = "${pagerState.currentPage + 1} / ${photos.size}",
-                color = PaperDim,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                letterSpacing = 0.8.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0x661A1815))
-                    .padding(horizontal = 11.dp, vertical = 6.dp),
+            GalleryPage(
+                photo = photo,
+                context = context,
+                onToggleChrome = { chromeVisible = !chromeVisible },
             )
         }
 
-        val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: photos.first()
-        GalleryInfoPanel(
-            photo = currentPhoto,
-            onOpenSystemGallery = {
-                try {
-                    context.startActivity(MediaRepository.systemGalleryIntent(currentPhoto.uri))
-                } catch (t: ActivityNotFoundException) {
-                    Toast.makeText(context, "没有找到可用的系统相册或图片查看器", Toast.LENGTH_SHORT).show()
-                } catch (t: Throwable) {
-                    Toast.makeText(context, "无法打开系统相册：${t.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+        // Top gradient + back / counter.
+        AnimatedVisibility(
+            visible = chromeVisible,
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 0.92f), Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                        )
+                    )
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x661A1815))
+                        .border(1.dp, GlassLight, CircleShape)
+                        .clickable(onClickLabel = "返回相册", onClick = onBack),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowBack,
+                        contentDescription = "返回相册",
+                        tint = Paper,
+                        modifier = Modifier.size(22.dp),
+                    )
                 }
-            },
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "LUCID CONTACTS",
+                        color = Amber,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.5.sp,
+                        letterSpacing = 1.5.sp,
+                    )
+                    Text(
+                        text = "底片册",
+                        color = Paper,
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 22.sp,
+                        lineHeight = 25.sp,
+                    )
+                }
+                Text(
+                    text = "${pagerState.currentPage + 1} / ${photos.size}",
+                    color = PaperDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x661A1815))
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: photos.first()
+        AnimatedVisibility(
+            visible = chromeVisible,
             modifier = Modifier.align(Alignment.BottomCenter),
-        )
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            GalleryInfoPanel(
+                photo = currentPhoto,
+                onOpenSystemGallery = {
+                    try {
+                        context.startActivity(MediaRepository.systemGalleryIntent(currentPhoto.uri))
+                    } catch (t: ActivityNotFoundException) {
+                        Toast.makeText(context, "没有找到可用的系统相册或图片查看器", Toast.LENGTH_SHORT).show()
+                    } catch (t: Throwable) {
+                        Toast.makeText(context, "无法打开系统相册：${t.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+        }
     }
 }
 
 @Composable
-private fun GalleryPage(photo: PhotoRecord, context: Context) {
+private fun GalleryPage(
+    photo: PhotoRecord,
+    context: Context,
+    onToggleChrome: () -> Unit,
+) {
     val bitmap by produceState<Bitmap?>(initialValue = null, photo.uri) {
         value = withContext(Dispatchers.IO) { loadSampledBitmap(context, photo.uri) }
     }
@@ -315,7 +372,7 @@ private fun GalleryPage(photo: PhotoRecord, context: Context) {
                                     offset = clampPan(candidate, newScale)
                                 }
                             },
-                            onTap = {},
+                            onTap = { onToggleChrome() },
                         )
                     },
             )
@@ -558,4 +615,10 @@ private fun loadSampledBitmap(context: Context, uri: Uri): Bitmap? {
     } catch (t: Throwable) {
         null
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

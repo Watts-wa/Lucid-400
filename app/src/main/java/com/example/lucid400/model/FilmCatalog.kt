@@ -10,7 +10,7 @@ package com.example.lucid400.model
 object FilmCatalog {
 
     const val CATALOG_VERSION = "1.0.0"
-    const val DEFAULT_FILM_ID = "portra400"
+    const val DEFAULT_FILM_ID = "gold200"
 
     val films: List<FilmStock> = listOf(
         portra400(),

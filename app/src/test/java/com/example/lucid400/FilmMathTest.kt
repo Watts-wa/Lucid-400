@@ -2,12 +2,19 @@ package com.example.lucid400
 
 import com.example.lucid400.film.FilmMath
 import com.example.lucid400.film.DevelopOptions
+import com.example.lucid400.camera.FocusMapping
+import com.example.lucid400.camera.FlashPolicy
+import com.example.lucid400.camera.LensIconKind
+import com.example.lucid400.camera.LensOption
+import com.example.lucid400.camera.lensIconKind
+import com.example.lucid400.model.FilmAspect
 import com.example.lucid400.model.FilmCatalog
+import com.example.lucid400.model.FlashMode
 import com.example.lucid400.model.FilmType
 import com.example.lucid400.model.SettingsState
 import com.example.lucid400.model.WatermarkInk
 import com.example.lucid400.model.WatermarkStyle
-import com.example.lucid400.ui.components.FilmPackDesigns
+import com.example.lucid400.ui.components.canisterArtwork
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -110,16 +117,9 @@ class FilmCatalogTest {
     }
 
     @Test
-    fun every_stock_has_its_own_canister_artwork_and_printed_label() {
-        val styles = FilmCatalog.films.map { film ->
-            val design = FilmPackDesigns.of(film)
-            assertTrue("${film.id}: label line 1", design.line1.isNotBlank())
-            assertTrue("${film.id}: label ISO line", design.line2.isNotBlank())
-            assertTrue("${film.id}: label line 3", design.line3.isNotBlank())
-            assertTrue("${film.id}: artwork differs from the generic fallback", design.style.name != "GOLD" || film.id == "gold200")
-            design.style
-        }
-        assertEquals("each of the 19 stocks needs a distinct artwork style", 19, styles.toSet().size)
+    fun every_stock_has_its_own_canister_artwork_resource() {
+        val resources = FilmCatalog.films.map { film -> canisterArtwork(film.id) }
+        assertEquals("each of the 19 stocks needs its own canister image", 19, resources.toSet().size)
     }
 
     @Test
@@ -129,7 +129,16 @@ class FilmCatalogTest {
         assertTrue(WatermarkInk.WHITE.argb != WatermarkInk.ORANGE.argb)
         assertEquals("LUCID 400", SettingsState().signatureName)
         assertEquals("纯日期", WatermarkStyle.DATE_STAMP.label)
-        assertTrue(SettingsState().saveRawDng)
+        assertEquals("gold200", FilmCatalog.DEFAULT_FILM_ID)
+        assertEquals("Gold 200", SettingsState().film.name)
+        assertEquals(FilmAspect.RATIO_3_2, SettingsState().aspect)
+        assertEquals(WatermarkStyle.DATE_STAMP, SettingsState().watermark)
+        assertFalse(SettingsState().saveRawDng)
+        assertFalse(SettingsState().tapFocusEnabled)
+        assertEquals(FlashMode.OFF, SettingsState().flashMode)
+        assertEquals(FlashMode.AUTO, FlashMode.OFF.next())
+        assertEquals(FlashMode.ON, FlashMode.AUTO.next())
+        assertEquals(FlashMode.OFF, FlashMode.ON.next())
 
         val settings = SettingsState(
             watermark = WatermarkStyle.FILM_BORDER,
@@ -142,6 +151,66 @@ class FilmCatalogTest {
         assertEquals(WatermarkInk.ORANGE, options.watermarkInk)
         assertEquals("Watts", options.signatureName)
         assertFalse(options.saveRawDng)
+    }
+
+    @Test
+    fun focus_mapping_undoes_preview_rotation_and_clamps_to_the_active_array() {
+        val rotation90 = FocusMapping.previewToSensor(0.2f, 0.3f, 90)
+        assertEquals(0.3f, rotation90.x, 0.0001f)
+        assertEquals(0.8f, rotation90.y, 0.0001f)
+        val rotation270 = FocusMapping.previewToSensor(0.2f, 0.3f, 270)
+        assertEquals(0.7f, rotation270.x, 0.0001f)
+        assertEquals(0.2f, rotation270.y, 0.0001f)
+
+        val region = FocusMapping.focusRegion(
+            nx = 0f, ny = 0f, sensorOrientation = 90,
+            activeLeft = 0, activeTop = 0, activeWidth = 4000, activeHeight = 3000,
+            fraction = 0.2f,
+        )
+        assertEquals(600, region[2] - region[0])
+        assertEquals(600, region[3] - region[1])
+        assertTrue(region[0] >= 0 && region[1] >= 0)
+        assertTrue(region[2] <= 4000 && region[3] <= 3000)
+    }
+
+    @Test
+    fun lens_icon_length_follows_the_focal_length_class() {
+        fun lens(name: String) = LensOption(
+            cameraId = "0",
+            displayName = name,
+            lensLabel = name,
+            focalLengthMm = 6f,
+            equivalentFocalLengthMm = 24f,
+            aperture = 1.8f,
+            rawSupported = true,
+            rawLabel = "RAW",
+            isoRange = "100–3200",
+            manualSensorSupported = false,
+            isFrontFacing = false,
+            eligible = true,
+            unsupportedReason = null,
+            capabilities = null,
+        )
+        assertEquals(LensIconKind.ULTRA_WIDE, lensIconKind(lens("超广角")))
+        assertEquals(LensIconKind.MAIN, lensIconKind(lens("主摄")))
+        assertEquals(LensIconKind.TELEPHOTO, lensIconKind(lens("长焦")))
+        assertEquals(LensIconKind.MAIN, lensIconKind(lens("前置")))
+    }
+
+    @Test
+    fun flash_policy_guards_unsupported_and_fixed_iso_cases_and_precapture_rules() {
+        assertEquals(FlashMode.OFF, FlashPolicy.effective(FlashMode.ON, false, true, true, false, false))
+        assertEquals(FlashMode.OFF, FlashPolicy.effective(FlashMode.ON, true, true, true, true, false))
+        assertEquals(FlashMode.OFF, FlashPolicy.effective(FlashMode.AUTO, true, false, true, false, false))
+        assertEquals(FlashMode.OFF, FlashPolicy.effective(FlashMode.ON, true, true, false, false, false))
+        assertEquals(FlashMode.OFF, FlashPolicy.effective(FlashMode.ON, true, true, true, false, true))
+        assertEquals(FlashMode.AUTO, FlashPolicy.effective(FlashMode.AUTO, true, true, true, false, false))
+        assertEquals(FlashMode.ON, FlashPolicy.effective(FlashMode.ON, true, true, true, false, false))
+
+        assertTrue(FlashPolicy.needsPrecapture(FlashMode.ON, flashRequired = false))
+        assertTrue(FlashPolicy.needsPrecapture(FlashMode.AUTO, flashRequired = true))
+        assertFalse(FlashPolicy.needsPrecapture(FlashMode.AUTO, flashRequired = false))
+        assertFalse(FlashPolicy.needsPrecapture(FlashMode.OFF, flashRequired = true))
     }
 
     @Test
