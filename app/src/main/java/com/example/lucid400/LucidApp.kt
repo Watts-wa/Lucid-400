@@ -1,19 +1,20 @@
 package com.example.lucid400
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -26,11 +27,13 @@ import com.example.lucid400.ui.screens.AlbumOverviewScreen
 import com.example.lucid400.ui.screens.AboutScreen
 import com.example.lucid400.ui.screens.CameraScreen
 import com.example.lucid400.ui.screens.EffectsScreen
+import com.example.lucid400.ui.screens.FilmCollectionScreen
 import com.example.lucid400.ui.screens.GalleryScreen
 import com.example.lucid400.ui.screens.SettingsScreen
 
 private const val ROUTE_CAMERA = "camera"
 private const val ROUTE_ALBUM = "album"
+private const val ROUTE_COLLECTION = "collection"
 private const val ROUTE_GALLERY = "gallery"
 private const val ROUTE_SETTINGS = "settings"
 private const val ROUTE_EFFECTS = "effects"
@@ -47,14 +50,18 @@ fun LucidApp(viewModel: LucidViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var route by rememberSaveable { mutableStateOf(ROUTE_CAMERA) }
     var autoRequested by rememberSaveable { mutableStateOf(false) }
-    // A frozen copy prevents newly finished frames (inserted at index 0) from moving the page under
-    // the user's finger while they are browsing the old contact sheet.
-    var gallerySnapshot by remember { mutableStateOf<List<PhotoRecord>>(emptyList()) }
+    var galleryInitialUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var galleryReturnRoute by rememberSaveable { mutableStateOf(ROUTE_ALBUM) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         viewModel.onPermissionResult(granted)
+    }
+    val deleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
     }
 
     LaunchedEffect(Unit) {
@@ -62,6 +69,16 @@ fun LucidApp(viewModel: LucidViewModel) {
             autoRequested = true
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    LaunchedEffect(ui.pendingDeleteRequest?.id) {
+        val request = ui.pendingDeleteRequest ?: return@LaunchedEffect
+        runCatching {
+            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+        }.onFailure {
+            viewModel.onSystemDeleteResult(false)
+        }
+        viewModel.consumePendingDeleteRequest()
     }
 
     // Host foreground/background.
@@ -90,9 +107,18 @@ fun LucidApp(viewModel: LucidViewModel) {
     BackHandler(enabled = route != ROUTE_CAMERA) {
         route = when (route) {
             ROUTE_EFFECTS, ROUTE_ABOUT -> ROUTE_SETTINGS
-            ROUTE_GALLERY -> ROUTE_ALBUM
+            ROUTE_GALLERY -> galleryReturnRoute
+            ROUTE_COLLECTION -> ROUTE_ALBUM
             else -> ROUTE_CAMERA
         }
+    }
+
+    fun openGalleryAt(photo: PhotoRecord?, fromRoute: String) {
+        viewModel.dismissNotice()
+        viewModel.refreshGallery()
+        galleryInitialUri = photo?.uri?.toString()
+        galleryReturnRoute = fromRoute
+        route = ROUTE_GALLERY
     }
 
     when (route) {
@@ -114,6 +140,7 @@ fun LucidApp(viewModel: LucidViewModel) {
             onDismissWhatsNew = viewModel::dismissWhatsNew,
             onTapFocus = viewModel::tapToFocus,
             onCycleFlash = viewModel::cycleFlashMode,
+            onUpdateProExposure = viewModel::updateProExposure,
             onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
             onOpenAppSettings = { openAppSettings(context) },
         )
@@ -122,18 +149,30 @@ fun LucidApp(viewModel: LucidViewModel) {
             developing = ui.developing,
             queuedJobs = ui.queuedJobs,
             onBack = { route = ROUTE_CAMERA },
-            onOpenDeveloped = {
-                gallerySnapshot = ui.gallery
-                route = ROUTE_GALLERY
-            },
+            onOpenPhoto = { photo -> openGalleryAt(photo, ROUTE_ALBUM) },
+            onOpenCollection = { route = ROUTE_COLLECTION },
+            onRefreshGallery = { viewModel.refreshGallery() },
+        )
+        ROUTE_COLLECTION -> FilmCollectionScreen(
+            photos = ui.gallery,
+            onBack = { route = ROUTE_ALBUM },
+            onOpenPhoto = { photo -> openGalleryAt(photo, ROUTE_COLLECTION) },
+            onDeletePhotos = viewModel::deletePhotos,
+            onRefreshGallery = { viewModel.refreshGallery() },
         )
         ROUTE_GALLERY -> GalleryScreen(
-            photos = if (gallerySnapshot.isNotEmpty()) gallerySnapshot else ui.gallery,
-            onBack = { route = ROUTE_ALBUM },
+            photos = ui.gallery,
+            initialPhotoUri = galleryInitialUri?.let { Uri.parse(it) },
+            onBack = { route = galleryReturnRoute },
+            onToggleFavorite = viewModel::toggleFavorite,
+            onDeletePhoto = { photo -> viewModel.deletePhotos(listOf(photo)) },
+            onRefreshGallery = { viewModel.refreshGallery() },
         )
         ROUTE_SETTINGS -> SettingsScreen(
             state = ui.settings,
             capabilities = ui.capabilities,
+            // Only expose the mirror switch when the app can actually switch to a usable front lens.
+            frontCameraAvailable = ui.lenses.any { it.isFrontFacing },
             onBack = { route = ROUTE_CAMERA },
             onUpdate = viewModel::updateSettings,
             onOpenEffects = { route = ROUTE_EFFECTS },

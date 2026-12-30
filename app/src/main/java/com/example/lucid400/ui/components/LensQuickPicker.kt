@@ -31,25 +31,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.lucid400.camera.LensOption
-import com.example.lucid400.camera.lensIconKind
+import com.example.lucid400.camera.focalLabel
 import com.example.lucid400.ui.theme.Amber
 import com.example.lucid400.ui.theme.Muted
 import com.example.lucid400.ui.theme.Paper
 import com.example.lucid400.ui.theme.PaperDim
-import java.util.Locale
-import kotlin.math.roundToInt
 
 /**
- * Compact lens chooser shown just above the bottom-right lens icon.
+ * Compact focal-length chooser shown just above the bottom-right focal read-out.
  *
  * Only eligible lenses are ever passed in; the list intentionally shows just the type name and the
- * 35mm-equivalent focal length. There is no modal scrim or giant dialog: the caller hosts this card
+ * 35mm-equivalent focal length. Software crops are labelled in a lighter colour. There is no modal
+ * scrim or giant dialog: the caller hosts this card
  * in a small overlay and dismisses it on an outside tap / Back.
  */
 @Composable
 fun LensQuickPicker(
     lenses: List<LensOption>,
-    currentCameraId: String?,
+    selectedLensId: String?,
     onSelect: (LensOption) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -72,7 +71,7 @@ fun LensQuickPicker(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "镜头",
+                text = "焦段",
                 color = Paper,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -104,7 +103,7 @@ fun LensQuickPicker(
                 )
             }
             visible.forEach { lens ->
-                val current = lens.cameraId == currentCameraId
+                val current = lens.id == selectedLensId
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -115,26 +114,21 @@ fun LensQuickPicker(
                             role = Role.Button,
                             onClickLabel = if (current) "当前为${lens.displayName}" else "切换到${lens.displayName}",
                         ) { onSelect(lens) }
-                        .padding(horizontal = 7.dp),
+                        .padding(horizontal = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SideLensIcon(
-                        modifier = Modifier.width(32.dp).height(21.dp),
-                        kind = lensIconKind(lens),
-                    )
-                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = lens.displayName,
-                        color = Paper,
-                        fontSize = 13.5.sp,
-                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (lens.isCrop) PaperDim else Paper,
+                        fontSize = if (lens.isCrop) 12.5.sp else 13.5.sp,
+                        fontWeight = if (current && !lens.isCrop) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = focalLabel(lens),
-                        color = if (current) Amber else PaperDim,
+                        text = lens.focalLabel(),
+                        color = if (current) Amber else if (lens.isCrop) PaperDim else PaperDim.copy(alpha = 0.88f),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 10.5.sp,
@@ -156,11 +150,4 @@ fun LensQuickPicker(
             }
         }
     }
-}
-
-private fun focalLabel(lens: LensOption): String {
-    val equivalent = lens.equivalentFocalLengthMm?.takeIf { it.isFinite() && it > 0f }
-    if (equivalent != null) return "${equivalent.roundToInt()}mm"
-    val physical = lens.focalLengthMm?.takeIf { it.isFinite() && it > 0f } ?: return "—"
-    return String.format(Locale.US, "%.1fmm", physical)
 }

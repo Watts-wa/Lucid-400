@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -63,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -71,14 +73,20 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.lucid400.CameraUiState
@@ -87,9 +95,12 @@ import com.example.lucid400.MAX_PENDING_FRAMES
 import com.example.lucid400.UiNotice
 import com.example.lucid400.camera.CameraPipeline
 import com.example.lucid400.camera.LensOption
-import com.example.lucid400.camera.LensIconKind
-import com.example.lucid400.camera.lensIconKind
+import com.example.lucid400.camera.ExposureReadout
+import com.example.lucid400.camera.ProExposurePolicy
+import com.example.lucid400.camera.ProExposureState
+import com.example.lucid400.camera.focalLabel
 import com.example.lucid400.film.FilmMath
+import com.example.lucid400.model.FilmAspect
 import com.example.lucid400.model.FilmStock
 import com.example.lucid400.model.FlashMode
 import com.example.lucid400.model.SettingsState
@@ -98,8 +109,13 @@ import com.example.lucid400.ui.components.FilmCanisterIcon
 import com.example.lucid400.ui.components.FilmPickerDialog
 import com.example.lucid400.ui.components.FirstRunNotice
 import com.example.lucid400.ui.components.FlashModeButton
-import com.example.lucid400.ui.components.LensButton
+import com.example.lucid400.ui.components.FocalLengthButton
 import com.example.lucid400.ui.components.LensQuickPicker
+import com.example.lucid400.ui.components.PRO_CONTROLS_HEIGHT
+import com.example.lucid400.ui.components.PRO_PANEL_HEIGHT
+import com.example.lucid400.ui.components.ProExposureControls
+import com.example.lucid400.ui.components.ProPanel
+import com.example.lucid400.ui.components.ProPanelPopup
 import com.example.lucid400.ui.components.ShutterButton
 import com.example.lucid400.ui.components.WhatsNewNotice
 import com.example.lucid400.ui.theme.Amber
@@ -132,19 +148,34 @@ fun CameraScreen(
     onDismissWhatsNew: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
     onCycleFlash: () -> Unit,
+    onUpdateProExposure: ((ProExposureState) -> ProExposureState) -> Unit,
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showFilmPicker by rememberSaveable { mutableStateOf(false) }
     var showLensPicker by rememberSaveable { mutableStateOf(false) }
+    var proPanel by rememberSaveable { mutableStateOf<ProPanel?>(null) }
+    var proControlsBounds by remember { mutableStateOf<Rect?>(null) }
+    val proScrimInteraction = remember { MutableInteractionSource() }
     val film = ui.settings.film
     val haptics = LocalHapticFeedback.current
     val lensDismissInteraction = remember { MutableInteractionSource() }
     val previewColorFilter = remember(film.id) {
         ColorFilter.colorMatrix(ColorMatrix(FilmMath.previewColorMatrix(film)))
     }
-    BackHandler(enabled = showLensPicker) { showLensPicker = false }
+    val selectedLens = ui.lenses.firstOrNull { it.id == ui.selectedLensId }
+        ?: ui.lenses.firstOrNull { !it.isCrop && it.cameraId == ui.capabilities?.cameraId }
+    val focalDisplay = selectedLens?.focalLabel() ?: "—"
+    val cropFactor = selectedLens?.cropFactor?.takeIf { it.isFinite() && it >= 1f } ?: 1f
+    val mirrorPreview = ui.settings.mirrorFrontCamera && selectedLens?.isFrontFacing == true
+
+    BackHandler(enabled = showLensPicker || proPanel != null) {
+        if (proPanel != null) proPanel = null else showLensPicker = false
+    }
+    LaunchedEffect(ui.settings.proMode, ui.permissionGranted) {
+        if (!ui.settings.proMode || !ui.permissionGranted) proPanel = null
+    }
 
     Box(
         modifier = modifier
@@ -173,11 +204,12 @@ fun CameraScreen(
             val albumEnabled = !isBusy
             val lensEnabled = !isBusy && ui.lenses.isNotEmpty()
             val flashAvailable = ui.capabilities?.flashAvailable == true
-            val flashUsable = flashAvailable && !fixedIsoActive
+            val flashUsable = ProExposurePolicy.flashUsable(ui.settings, ui.proExposure, ui.capabilities)
             val effectiveFlashMode = if (flashUsable) ui.settings.flashMode else FlashMode.OFF
             val flashDescription = when {
                 !flashAvailable -> "当前镜头不支持闪光灯"
                 fixedIsoActive -> "固定 ISO 开启时无法使用闪光灯"
+                !flashUsable -> "手动曝光时无法使用闪光灯"
                 else -> "闪光灯：${ui.settings.flashMode.label}，点按切换"
             }
 
@@ -215,45 +247,74 @@ fun CameraScreen(
                 ) {
                     BoxWithConstraints(
                         modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
+                        contentAlignment = Alignment.TopStart,
                     ) {
-                        val ratio = ui.settings.aspect.ratio
-                        var boxW = maxWidth
-                        var boxH = boxW * ratio
-                        if (boxH > maxHeight) {
-                            boxH = maxHeight
-                            boxW = boxH / ratio
-                        }
+                        val layout = cameraFinderLayout(
+                            width = maxWidth,
+                            height = maxHeight,
+                            aspect = ui.settings.aspect,
+                            proMode = ui.settings.proMode,
+                        )
                         Viewfinder(
                             ui = ui,
                             previewFlow = previewFlow,
                             previewColorFilter = previewColorFilter,
                             onRetryCamera = onRetryCamera,
                             onTapFocus = onTapFocus,
-                            modifier = Modifier
-                                .width(boxW)
-                                .height(boxH),
-                        )
-                    }
-
-                    if (ui.capabilities != null && !ui.capabilities.rawSupported) {
-                        RawFallbackBanner(
+                            cropFactor = cropFactor,
+                            mirrorPreview = mirrorPreview,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .padding(top = layout.viewfinderTop)
+                                .width(layout.viewfinderWidth)
+                                .height(layout.viewfinderHeight),
                         )
-                    }
+                        if (ui.settings.proMode) {
+                            ProExposureControls(
+                                caps = ui.capabilities,
+                                settings = ui.settings,
+                                state = ui.proExposure,
+                                readout = ui.exposureReadout,
+                                expanded = proPanel,
+                                cameraReady = ui.cameraOpen && !isBusy,
+                                onOpenPanel = { panel ->
+                                    proPanel = if (proPanel == panel) null else panel
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = layout.controlsTop)
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { proControlsBounds = it.boundsInRoot() },
+                            )
+                        }
 
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = ui.notice != null,
-                        enter = fadeIn() + slideInVertically { it / 4 },
-                        exit = fadeOut() + slideOutVertically { it / 4 },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                    ) {
-                        ui.notice?.let { notice ->
-                            NoticeBanner(notice = notice, onDismiss = onDismissNotice)
+                        if (ui.capabilities != null && !ui.capabilities.rawSupported) {
+                            RawFallbackBanner(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = ui.notice != null,
+                            enter = fadeIn() + slideInVertically { it / 4 },
+                            exit = fadeOut() + slideOutVertically { it / 4 },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(
+                                    start = 4.dp,
+                                    end = 4.dp,
+                                    bottom = cameraNoticeBottomPadding(
+                                        height = maxHeight,
+                                        proMode = ui.settings.proMode,
+                                        controlsTop = layout.controlsTop,
+                                    ),
+                                ),
+                        ) {
+                            ui.notice?.let { notice ->
+                                NoticeBanner(notice = notice, onDismiss = onDismissNotice)
+                            }
                         }
                     }
                 }
@@ -301,7 +362,7 @@ fun CameraScreen(
                     )
                 }
 
-                // Bottom controls: album left, shutter centre, side-view lens right.
+                // Bottom controls: album left, shutter centre, focal read-out + flash right.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -332,15 +393,16 @@ fun CameraScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        LensButton(
+                        FocalLengthButton(
+                            focalText = focalDisplay,
+                            isCrop = selectedLens?.isCrop == true,
                             enabled = lensEnabled,
-                            onClick = { showLensPicker = true },
-                            lensKind = ui.lenses
-                                .firstOrNull { it.cameraId == ui.capabilities?.cameraId }
-                                ?.let(::lensIconKind)
-                                ?: LensIconKind.MAIN,
+                            onClick = {
+                                proPanel = null
+                                showLensPicker = true
+                            },
                         )
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(2.dp))
                         FlashModeButton(
                             mode = effectiveFlashMode,
                             enabled = flashUsable && !isBusy,
@@ -352,7 +414,7 @@ fun CameraScreen(
             }
         }
 
-        // Small lens picker above the lens icon. The transparent scrim makes any tap outside the
+        // Small focal picker above the focal read-out. The transparent scrim makes any tap outside the
         // card dismiss it; BackHandler above does the same for the system back gesture.
         if (showLensPicker) {
             Box(
@@ -361,20 +423,72 @@ fun CameraScreen(
                     .clickable(
                         interactionSource = lensDismissInteraction,
                         indication = null,
-                        onClickLabel = "关闭镜头选择",
+                        onClickLabel = "关闭焦段选择",
                     ) { showLensPicker = false },
             )
             LensQuickPicker(
                 lenses = ui.lenses,
-                currentCameraId = ui.capabilities?.cameraId,
+                selectedLensId = selectedLens?.id,
                 onSelect = { lens ->
                     showLensPicker = false
-                    if (lens.cameraId != ui.capabilities?.cameraId) onSwitchLens(lens)
+                    if (lens.id != selectedLens?.id) onSwitchLens(lens)
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = 10.dp, bottom = 132.dp),
             )
+        }
+
+        // Professional slider / dial. Placed after the main layout so the transparent scrim and the
+        // floating panel are above every control; the scrim dismisses on any tap outside the panel.
+        val openProPanel = proPanel
+        if (openProPanel != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clickable(
+                        interactionSource = proScrimInteraction,
+                        indication = null,
+                        onClickLabel = "关闭专业调整",
+                    ) { proPanel = null },
+            )
+            val anchor = proControlsBounds
+            if (anchor != null) {
+                // The scrim covers the original strip, so draw an interactive copy above the scrim at
+                // the exact same position. Tapping another parameter button then switches directly
+                // to that panel instead of first consuming the tap to dismiss the current one.
+                val controlsTopPx = anchor.top.toInt()
+                ProExposureControls(
+                    caps = ui.capabilities,
+                    settings = ui.settings,
+                    state = ui.proExposure,
+                    readout = ui.exposureReadout,
+                    expanded = openProPanel,
+                    cameraReady = ui.cameraOpen && !ui.isBusy,
+                    onOpenPanel = { panel ->
+                        proPanel = if (proPanel == panel) null else panel
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .offset { IntOffset(0, controlsTopPx) }
+                        .fillMaxWidth(),
+                )
+                val panelTop = with(LocalDensity.current) {
+                    (anchor.top.toInt() - PRO_PANEL_HEIGHT.roundToPx() - 8.dp.roundToPx())
+                        .coerceAtLeast(12.dp.roundToPx())
+                }
+                ProPanelPopup(
+                    panel = openProPanel,
+                    caps = ui.capabilities,
+                    settings = ui.settings,
+                    state = ui.proExposure,
+                    readout = ui.exposureReadout,
+                    onUpdate = onUpdateProExposure,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .offset { IntOffset(0, panelTop) },
+                )
+            }
         }
     }
 
@@ -397,6 +511,63 @@ fun CameraScreen(
         }
     }
 
+}
+
+private data class CameraFinderLayout(
+    val viewfinderTop: Dp,
+    val viewfinderWidth: Dp,
+    val viewfinderHeight: Dp,
+    val controlsTop: Dp,
+)
+
+/**
+ * Finder geometry. Without pro mode the finder is simply centred as before. With pro mode, 3:2 and
+ * 16:9 share one reserved frame/control position, and 4:3 and 1:1 share the other; both groups keep
+ * the controls below the finder while the group frame keeps the whole block vertically centred.
+ */
+private fun cameraFinderLayout(
+    width: Dp,
+    height: Dp,
+    aspect: FilmAspect,
+    proMode: Boolean,
+): CameraFinderLayout {
+    val ratio = aspect.ratio
+    if (!proMode) {
+        var boxW = width
+        var boxH = boxW * ratio
+        if (boxH > height) {
+            boxH = height
+            boxW = boxH / ratio
+        }
+        return CameraFinderLayout(
+            viewfinderTop = (height - boxH) * 0.5f,
+            viewfinderWidth = boxW,
+            viewfinderHeight = boxH,
+            controlsTop = height,
+        )
+    }
+    val groupA = aspect == FilmAspect.RATIO_3_2 || aspect == FilmAspect.RATIO_16_9
+    val groupMaxFactor = if (groupA) 16f / 9f else 4f / 3f
+    val gap = 12.dp
+    val verticalMargin = 4.dp
+    val available = (height - PRO_CONTROLS_HEIGHT - gap - verticalMargin * 2f).coerceAtLeast(1.dp)
+    val groupFrameHeight = minOf(width * groupMaxFactor, available)
+    val naturalHeight = width * ratio
+    val actualHeight = minOf(naturalHeight, groupFrameHeight).coerceAtLeast(1.dp)
+    val actualWidth = actualHeight / ratio
+    val blockHeight = groupFrameHeight + gap + PRO_CONTROLS_HEIGHT
+    val blockTop = (height - blockHeight) * 0.5f
+    return CameraFinderLayout(
+        viewfinderTop = blockTop + (groupFrameHeight - actualHeight) * 0.5f,
+        viewfinderWidth = actualWidth,
+        viewfinderHeight = actualHeight,
+        controlsTop = blockTop + groupFrameHeight + gap,
+    )
+}
+
+private fun cameraNoticeBottomPadding(height: Dp, proMode: Boolean, controlsTop: Dp): Dp {
+    if (!proMode) return 4.dp
+    return (height - controlsTop - PRO_CONTROLS_HEIGHT + 6.dp).coerceAtLeast(6.dp)
 }
 
 @Composable
@@ -584,6 +755,8 @@ private fun Viewfinder(
     previewColorFilter: ColorFilter,
     onRetryCamera: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
+    cropFactor: Float,
+    mirrorPreview: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(24.dp)
@@ -609,6 +782,8 @@ private fun Viewfinder(
             previewColorFilter = previewColorFilter,
             onRetryCamera = onRetryCamera,
             onTapFocus = onTapFocus,
+            cropFactor = cropFactor,
+            mirrorPreview = mirrorPreview,
         )
 
         // A still capture is only a short camera operation. Developing happens off-screen in the
@@ -656,6 +831,8 @@ private fun ViewfinderPreviewLayer(
     previewColorFilter: ColorFilter,
     onRetryCamera: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
+    cropFactor: Float,
+    mirrorPreview: Boolean,
 ) {
     val preview by previewFlow.collectAsStateWithLifecycle()
     val focusSupported = ui.settings.tapFocusEnabled && ui.capabilities?.afRegionsSupported == true
@@ -676,36 +853,52 @@ private fun ViewfinderPreviewLayer(
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (ui.cameraOpen && preview != null) {
-            Image(
-                bitmap = preview!!.asImageBitmap(),
-                contentDescription = "相机实时取景画面",
-                contentScale = ContentScale.Crop,
-                colorFilter = previewColorFilter,
+            val imageBitmap = preview!!.asImageBitmap()
+            val safeCrop = cropFactor.coerceAtLeast(1f)
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(focusEnabled) {
+                    .pointerInput(focusEnabled, safeCrop, mirrorPreview) {
                         if (!focusEnabled) return@pointerInput
                         detectTapGestures { tap ->
                             val image = latestPreview ?: return@detectTapGestures
                             if (image.width <= 0 || image.height <= 0) return@detectTapGestures
-                            // The preview is drawn with ContentScale.Crop. Undo that crop so the
-                            // normalized point belongs to the bitmap that Camera2 produced.
+                            // The preview is drawn with ContentScale.Crop and scaled by the software
+                            // focal crop. Undo both so the point belongs to the full Camera2 bitmap.
                             val scale = max(
                                 size.width / image.width.toFloat(),
                                 size.height / image.height.toFloat(),
-                            )
+                            ) * safeCrop
                             val drawWidth = image.width * scale
                             val drawHeight = image.height * scale
                             val originX = (size.width - drawWidth) / 2f
                             val originY = (size.height - drawHeight) / 2f
-                            val nx = ((tap.x - originX) / drawWidth).coerceIn(0f, 1f)
+                            val rawNx = ((tap.x - originX) / drawWidth).coerceIn(0f, 1f)
+                            // The displayed preview is mirrored on the front camera; map the tap back
+                            // to the unmirrored Camera2 sensor coordinate before focusing.
+                            val nx = if (mirrorPreview) 1f - rawNx else rawNx
                             val ny = ((tap.y - originY) / drawHeight).coerceIn(0f, 1f)
                             markerSequence += 1
                             marker = FocusMarker(markerSequence, tap)
                             latestTapHandler(nx, ny)
                         }
                     },
-            )
+            ) {
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = "相机实时取景画面",
+                    contentScale = ContentScale.Crop,
+                    colorFilter = previewColorFilter,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            // Flip around the centre so the cropped viewfinder stays in place while
+                            // the live image and the eventual JPEG both read mirror-corrected.
+                            scaleX = if (mirrorPreview) -safeCrop else safeCrop
+                            scaleY = safeCrop
+                        },
+                )
+            }
         } else {
             ViewfinderPlaceholder(ui = ui, onRetryCamera = onRetryCamera)
         }

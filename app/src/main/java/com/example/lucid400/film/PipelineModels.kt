@@ -49,6 +49,10 @@ data class DevelopOptions(
     /** Physical phone orientation in degrees counter-clockwise from portrait (0/90/180/270). */
     val deviceRotationDegrees: Int = 0,
     val isFrontFacing: Boolean = false,
+    /** Mirror the final rendered frame horizontally. Only honoured for the front camera. */
+    val mirrorHorizontal: Boolean = false,
+    /** Software focal crop (1 = full frame). DNG archival always keeps the untouched full sensor. */
+    val cropFactor: Float = 1f,
 ) {
     companion object {
         fun from(
@@ -58,6 +62,8 @@ data class DevelopOptions(
             capturedAt: Long = System.currentTimeMillis(),
             deviceRotationDegrees: Int = 0,
             isFrontFacing: Boolean = false,
+            mirrorHorizontal: Boolean = false,
+            cropFactor: Float = 1f,
         ) =
             DevelopOptions(
                 film = settings.film,
@@ -72,6 +78,8 @@ data class DevelopOptions(
                 capturedAt = capturedAt,
                 deviceRotationDegrees = deviceRotationDegrees,
                 isFrontFacing = isFrontFacing,
+                mirrorHorizontal = mirrorHorizontal,
+                cropFactor = cropFactor,
             )
     }
 }

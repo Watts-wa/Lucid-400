@@ -8,12 +8,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.gestures.snapping.SnapPosition
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,6 +28,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,11 +45,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -60,11 +68,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.Dp
 import com.example.lucid400.DevelopingJobUi
 import com.example.lucid400.MAX_PENDING_FRAMES
 import com.example.lucid400.data.PhotoRecord
 import com.example.lucid400.model.FilmCatalog
 import com.example.lucid400.ui.components.FilmCanisterIcon
+import com.example.lucid400.ui.components.GalleryAutoRefresh
 import com.example.lucid400.ui.theme.Amber
 import com.example.lucid400.ui.theme.AmberDeep
 import com.example.lucid400.ui.theme.GlassLight
@@ -93,9 +103,12 @@ fun AlbumOverviewScreen(
     developing: DevelopingJobUi?,
     queuedJobs: Int,
     onBack: () -> Unit,
-    onOpenDeveloped: () -> Unit,
+    onOpenPhoto: (PhotoRecord) -> Unit,
+    onOpenCollection: () -> Unit,
+    onRefreshGallery: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    GalleryAutoRefresh(onRefreshGallery)
     val latest = photos.firstOrNull()
     Box(
         modifier = modifier
@@ -124,54 +137,64 @@ fun AlbumOverviewScreen(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
                     .padding(top = 2.dp, bottom = 30.dp),
             ) {
-                AlbumSectionHeader(
-                    title = "已冲洗",
-                    overline = "DEVELOPED",
-                    trailing = if (photos.isEmpty()) null else "最新一张  ·  共 ${photos.size} 张",
-                )
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    AlbumSectionHeader(
+                        title = "已冲洗",
+                        overline = "DEVELOPED",
+                        trailing = if (photos.isEmpty()) null else "最新一张  ·  共 ${photos.size} 张",
+                    )
+                }
                 if (latest != null) {
                     LatestDevelopedCard(
-                        photo = latest,
-                        onOpenDeveloped = onOpenDeveloped,
+                        photos = photos,
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenCollection = onOpenCollection,
                     )
                 } else {
-                    EmptyDevelopedCard()
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        EmptyDevelopedCard()
+                    }
                 }
 
-                Spacer(Modifier.height(26.dp))
-                AlbumSectionHeader(
-                    title = "冲洗中",
-                    overline = "IN THE DARKROOM",
-                    trailing = developing?.let { "${(it.progress * 100f).coerceIn(0f, 100f).roundToInt()}%" }
-                        ?: if (queuedJobs > 0) "等待 $queuedJobs 张" else "空闲",
-                )
-                if (developing != null) {
-                    DevelopingCard(developing = developing, queuedJobs = queuedJobs)
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 5.dp)
-                                .size(4.dp)
-                                .clip(CircleShape)
-                                .background(Muted),
-                        )
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            text = "暗房一次只冲洗一张；新拍的照片会自动排队，等待区最多 ${MAX_PENDING_FRAMES - 1} 张。",
-                            color = Muted,
-                            fontSize = 10.5.sp,
-                            lineHeight = 16.sp,
-                        )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Spacer(Modifier.height(26.dp))
+                    AlbumSectionHeader(
+                        title = "冲洗中",
+                        overline = "IN THE DARKROOM",
+                        trailing = developing?.let { "${(it.progress * 100f).coerceIn(0f, 100f).roundToInt()}%" }
+                            ?: if (queuedJobs > 0) "等待 $queuedJobs 张" else "空闲",
+                    )
+                    if (developing != null) {
+                        DevelopingCard(developing = developing, queuedJobs = queuedJobs)
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 5.dp)
+                                    .size(4.dp)
+                                    .clip(CircleShape)
+                                    .background(Muted),
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = "暗房一次只冲洗一张；新拍的照片会自动排队，等待区最多 ${MAX_PENDING_FRAMES - 1} 张。",
+                                color = Muted,
+                                fontSize = 10.5.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                    } else {
+                        EmptyDevelopingCard(queuedJobs = queuedJobs)
                     }
-                } else {
-                    EmptyDevelopingCard(queuedJobs = queuedJobs)
                 }
             }
         }
@@ -299,94 +322,75 @@ private fun AlbumSectionHeader(title: String, overline: String, trailing: String
     }
 }
 
+private val DEVELOPED_STRIP_HEIGHT = 260.dp
+private val ALBUM_CONTENT_INSET = 16.dp
+
 @Composable
-private fun LatestDevelopedCard(photo: PhotoRecord, onOpenDeveloped: () -> Unit) {
-    val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, photo.uri) {
-        value = withContext(Dispatchers.IO) { loadAlbumBitmap(context, photo.uri, 900) }
+private fun LatestDevelopedCard(
+    photos: List<PhotoRecord>,
+    onOpenPhoto: (PhotoRecord) -> Unit,
+    onOpenCollection: () -> Unit,
+) {
+    val latest = photos.firstOrNull() ?: return
+    val listState = rememberLazyListState()
+    val activeIndex = listState.firstVisibleItemIndex.coerceIn(0, photos.lastIndex)
+    val activePhoto = photos.getOrNull(activeIndex) ?: latest
+    LaunchedEffect(photos.size) {
+        if (photos.isNotEmpty() && listState.firstVisibleItemIndex > photos.lastIndex) {
+            listState.scrollToItem(photos.lastIndex)
+        }
     }
-    val shape = RoundedCornerShape(26.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(InkRaised)
-            .border(1.dp, Paper.copy(alpha = 0.10f), shape)
-            .clickable(role = Role.Button, onClickLabel = "打开底片册") { onOpenDeveloped() },
-    ) {
-        BoxWithConstraints(
+    // Square top corners: the info card starts directly under the photos, while its bottom keeps
+    // the original rounded corners.
+    val infoShape = RoundedCornerShape(
+        topStart = 0.dp,
+        topEnd = 0.dp,
+        bottomEnd = 26.dp,
+        bottomStart = 26.dp,
+    )
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // No enclosing image frame: the photographs themselves are the cards. The strip and the
+        // info card below share ALBUM_CONTENT_INSET, so their left edges line up exactly. The strip
+        // clips photos at that edge on the left, while its right side runs all the way to the screen
+        // edge so photos continue off-screen instead of ending at the info card's right margin.
+        LazyRow(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black),
+                .padding(start = ALBUM_CONTENT_INSET)
+                .height(DEVELOPED_STRIP_HEIGHT)
+                .clipToBounds(),
+            contentPadding = PaddingValues(end = ALBUM_CONTENT_INSET),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            flingBehavior = rememberSnapFlingBehavior(listState, SnapPosition.Start),
         ) {
-            val ratio = if (photo.width > 0 && photo.height > 0) {
-                photo.width.toFloat() / photo.height.toFloat()
-            } else 4f / 3f
-            // Keep the hero compact enough that the live "冲洗中" card (and its queue row) is
-            // visible on a typical portrait phone without making the user scroll first.
-            val imageHeight = (maxWidth / ratio).coerceIn(160.dp, 260.dp)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(imageHeight),
-                contentAlignment = Alignment.Center,
-            ) {
-                val image = bitmap
-                if (image != null) {
-                    Image(
-                        bitmap = image.asImageBitmap(),
-                        contentDescription = "最新冲洗完成的胶片照片：${photo.filmName}",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(
-                            color = Amber,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(28.dp),
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "读取最新底片…",
-                            color = Muted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.5.sp,
-                            letterSpacing = 0.8.sp,
-                        )
-                    }
-                }
-                Text(
-                    text = "最新一张",
-                    color = Paper,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                    letterSpacing = 0.7.sp,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(12.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Color.Black.copy(alpha = 0.68f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+            items(photos, key = { it.uri }) { photo ->
+                CarouselPhoto(
+                    photo = photo,
+                    width = carouselPhotoWidth(photo),
+                    height = DEVELOPED_STRIP_HEIGHT,
+                    onClick = { onOpenPhoto(photo) },
                 )
             }
         }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = ALBUM_CONTENT_INSET)
+                .clip(infoShape)
+                .background(InkRaised)
+                .border(1.dp, Paper.copy(alpha = 0.10f), infoShape)
                 .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilmCanisterIcon(
-                film = FilmCatalog.byId(photo.filmId),
+                film = FilmCatalog.byId(activePhoto.filmId),
                 modifier = Modifier.size(52.dp),
             )
             Spacer(Modifier.width(11.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = photo.filmName.ifBlank { FilmCatalog.byId(photo.filmId).label },
+                    text = activePhoto.filmName.ifBlank { FilmCatalog.byId(activePhoto.filmId).label },
                     color = Paper,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -396,7 +400,7 @@ private fun LatestDevelopedCard(photo: PhotoRecord, onOpenDeveloped: () -> Unit)
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "${formatAlbumDate(photo.capturedAt)}  ·  ${photo.exposureLabel.ifBlank { "自动曝光" }}",
+                    text = "${formatAlbumDate(activePhoto.capturedAt)}  ·  ${activePhoto.exposureLabel.ifBlank { "自动曝光" }}",
                     color = PaperDim,
                     fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
@@ -405,14 +409,24 @@ private fun LatestDevelopedCard(photo: PhotoRecord, onOpenDeveloped: () -> Unit)
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "${photo.aspect}  ·  ${photo.width}×${photo.height}",
+                    text = "${activePhoto.aspect}  ·  ${activePhoto.width}×${activePhoto.height}",
                     color = Muted,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.sp,
                 )
             }
             Spacer(Modifier.width(6.dp))
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "打开胶片集",
+                        onClick = onOpenCollection,
+                    )
+                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.ChevronRight,
                     contentDescription = null,
@@ -420,13 +434,74 @@ private fun LatestDevelopedCard(photo: PhotoRecord, onOpenDeveloped: () -> Unit)
                     modifier = Modifier.size(24.dp),
                 )
                 Text(
-                    text = "底片册",
+                    text = "胶片集",
                     color = Amber.copy(alpha = 0.9f),
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Medium,
                 )
             }
         }
+    }
+}
+
+/**
+ * Every photograph in the developed strip uses the same height. Its width follows the image's
+ * original aspect ratio, so no fixed-width thumbnail box or letterbox padding is involved.
+ */
+private fun carouselPhotoWidth(photo: PhotoRecord): Dp {
+    val ratio = if (photo.width > 0 && photo.height > 0) {
+        photo.width.toFloat() / photo.height.toFloat()
+    } else {
+        2f / 3f
+    }
+    return DEVELOPED_STRIP_HEIGHT * ratio.coerceIn(0.3f, 3f)
+}
+
+@Composable
+private fun CarouselPhoto(
+    photo: PhotoRecord,
+    width: Dp,
+    height: Dp,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(initialValue = null, photo.uri) {
+        value = withContext(Dispatchers.IO) { loadAlbumBitmap(context, photo.uri, 900) }
+    }
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(height)
+            .clip(shape)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "在底片册中查看 ${photo.filmName}",
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val image = bitmap
+        if (image != null) {
+            Image(
+                bitmap = image.asImageBitmap(),
+                contentDescription = "已冲洗胶片照片：${photo.filmName}",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            CircularProgressIndicator(
+                color = Amber,
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(26.dp),
+            )
+        }
+        // Outline the photo itself rather than a larger letterbox frame.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .border(1.dp, Color.White.copy(alpha = 0.22f), shape),
+        )
     }
 }
 
@@ -692,7 +767,7 @@ private fun formatAlbumDate(ms: Long): String {
  * Decodes a thumbnail for the library card on an IO thread. The input size is known before the
  * pixels are allocated, so the full 12–50 MP JPEG is never inflated into memory just for this page.
  */
-private fun loadAlbumBitmap(context: Context, uri: Uri, targetMaxDim: Int): Bitmap? {
+internal fun loadAlbumBitmap(context: Context, uri: Uri, targetMaxDim: Int): Bitmap? {
     return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {

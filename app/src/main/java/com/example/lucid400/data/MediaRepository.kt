@@ -1,10 +1,13 @@
 package com.example.lucid400.data
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
@@ -15,6 +18,21 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** Result of a gallery scan. [ok] separates a genuinely empty gallery from a failed MediaStore query. */
+data class GalleryScan(
+    val photos: List<PhotoRecord>,
+    val ok: Boolean,
+    val error: String? = null,
+)
+
+/** Result of deleting one or more photos. A pending system confirmation may still cover some URIs. */
+data class PhotoDeleteOutcome(
+    val deletedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val pendingIntentSender: IntentSender? = null,
+    val error: String? = null,
+)
 
 /**
  * MediaStore integration for Lucid 400's own gallery.
@@ -28,8 +46,9 @@ class MediaRepository(context: Context) {
     private val resolver = appContext.contentResolver
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun listPhotos(): List<PhotoRecord> {
+    fun scanPhotos(): GalleryScan {
         val result = ArrayList<PhotoRecord>()
+        val favorites = favoriteUris()
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
@@ -69,6 +88,7 @@ class MediaRepository(context: Context) {
                         capturedAt = taken.takeIf { it > 0 } ?: added,
                         width = width.takeIf { it > 0 } ?: fromPrefs?.width ?: 0,
                         height = height.takeIf { it > 0 } ?: fromPrefs?.height ?: 0,
+                        favorite = favorites.contains(uri.toString()),
                     ) ?: PhotoRecord(
                         uri = uri,
                         displayName = name,
@@ -78,15 +98,19 @@ class MediaRepository(context: Context) {
                         width = width,
                         height = height,
                         pipeline = "UNKNOWN",
+                        favorite = favorites.contains(uri.toString()),
                     )
                     result.add(record)
                 }
             }
         } catch (t: Throwable) {
             // Gallery must never crash the camera; return whatever could be read.
+            return GalleryScan(result, ok = false, error = t.message ?: t.javaClass.simpleName)
         }
-        return result
+        return GalleryScan(result, ok = true)
     }
+
+    fun listPhotos(): List<PhotoRecord> = scanPhotos().photos
 
     /**
      * Persist a processed JPEG and (if present) the original DNG. The temp DNG cache file is always
@@ -142,6 +166,120 @@ class MediaRepository(context: Context) {
         }
     }
 
+    /** Persist the favourite flag for a MediaStore URI. Returns false only if the write failed. */
+    fun setFavorite(uri: Uri, favorite: Boolean): Boolean {
+        if (uri == Uri.EMPTY) return false
+        val favorites = favoriteUris().toMutableSet()
+        val key = uri.toString()
+        val changed = if (favorite) favorites.add(key) else favorites.remove(key)
+        if (!changed) return true
+        return prefs.edit().putStringSet(KEY_FAVORITES, favorites).commit()
+    }
+
+    /**
+     * Delete JPEGs and their associated DNG originals. App-owned MediaStore entries can usually be
+     * deleted directly; if the OS refuses, a system delete request is returned for the Activity to
+     * launch. That fallback is important on OEM versions with stricter owner checks.
+     */
+    fun deletePhotos(photos: List<PhotoRecord>): PhotoDeleteOutcome {
+        val uris = LinkedHashSet<Uri>()
+        for (photo in photos) {
+            if (photo.uri != Uri.EMPTY) uris += photo.uri
+            photo.dngUri?.let { uris += it } ?: findDngFor(photo)?.let { uris += it }
+        }
+        if (uris.isEmpty()) return PhotoDeleteOutcome(deletedCount = 0)
+
+        var deleted = 0
+        var pendingCount = 0
+        var firstRecoverableSender: IntentSender? = null
+        val pendingUris = LinkedHashSet<Uri>()
+        var firstError: String? = null
+        for (uri in uris) {
+            try {
+                resolver.delete(uri, null, null)
+                deleted++
+                cleanupMetadata(uri)
+            } catch (e: RecoverableSecurityException) {
+                pendingUris += uri
+                pendingCount++
+                if (firstRecoverableSender == null) firstRecoverableSender = e.userAction.actionIntent.intentSender
+            } catch (e: SecurityException) {
+                pendingUris += uri
+                pendingCount++
+                if (firstError == null) firstError = e.message ?: "系统拒绝删除"
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t.message ?: t.javaClass.simpleName
+            }
+        }
+
+        if (pendingUris.isEmpty()) {
+            return PhotoDeleteOutcome(deletedCount = deleted, error = firstError)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return try {
+                val sender = MediaStore.createDeleteRequest(resolver, pendingUris.toList()).intentSender
+                PhotoDeleteOutcome(
+                    deletedCount = deleted,
+                    pendingCount = pendingUris.size,
+                    pendingIntentSender = sender,
+                    error = if (deleted == 0) firstError else null,
+                )
+            } catch (t: Throwable) {
+                PhotoDeleteOutcome(
+                    deletedCount = deleted,
+                    pendingCount = pendingUris.size,
+                    error = t.message ?: firstError ?: "无法发起系统删除确认",
+                )
+            }
+        }
+        // Android 10: RecoverableSecurityException carries one IntentSender at a time.
+        return PhotoDeleteOutcome(
+            deletedCount = deleted,
+            pendingCount = pendingUris.size,
+            pendingIntentSender = firstRecoverableSender,
+            error = if (firstRecoverableSender == null) firstError ?: "系统拒绝删除" else null,
+        )
+    }
+
+    /** Resolve the DNG sitting beside a JPEG when the saved metadata did not record its URI. */
+    private fun findDngFor(photo: PhotoRecord): Uri? {
+        val jpegName = photo.displayName.ifBlank { return null }
+        val base = if (jpegName.endsWith(".jpg", ignoreCase = true)) jpegName.dropLast(4) else jpegName
+        val dngName = photo.dngDisplayName ?: "${base}_RAW.dng"
+        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
+            "${MediaStore.Images.Media.DISPLAY_NAME} = ?"
+        val args = arrayOf(
+            "${Environment.DIRECTORY_PICTURES}/Lucid400/DNG/%",
+            dngName,
+        )
+        return try {
+            resolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID),
+                selection,
+                args,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val id = cursor.getLong(0)
+                ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun favoriteUris(): Set<String> =
+        prefs.getStringSet(KEY_FAVORITES, emptySet())?.toSet() ?: emptySet()
+
+    private fun cleanupMetadata(uri: Uri) {
+        val favorites = favoriteUris().toMutableSet()
+        val removed = favorites.remove(uri.toString())
+        val editor = prefs.edit().remove(prefKey(uri))
+        if (removed) editor.putStringSet(KEY_FAVORITES, favorites)
+        editor.apply()
+    }
+
     private fun readPrefs(uri: Uri): PhotoRecord? {
         val raw = prefs.getString(prefKey(uri), null) ?: return null
         return runCatching { PhotoRecord.fromJson(JSONObject(raw)) }.getOrNull()
@@ -165,7 +303,7 @@ class MediaRepository(context: Context) {
             val time = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(capturedAt))
             exif.setAttribute(ExifInterface.TAG_MAKE, "Lucid")
             exif.setAttribute(ExifInterface.TAG_MODEL, "Lucid 400")
-            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lucid 400 1.2.3")
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lucid 400 1.2.4")
             exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, metadataJson)
             exif.setAttribute(ExifInterface.TAG_ARTIST, "Lucid 400 open-source project")
             exif.setAttribute(ExifInterface.TAG_DATETIME, time)
@@ -233,6 +371,7 @@ class MediaRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "lucid_photo_metadata"
+        private const val KEY_FAVORITES = "favorite_uris"
         private fun prefKey(uri: Uri): String = "photo_${uri}"
 
         /** Intent that hands one photo to the phone's own gallery/photo viewer. */

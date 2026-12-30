@@ -1,6 +1,7 @@
 package com.example.lucid400.data
 
 import android.net.Uri
+import com.example.lucid400.camera.formatExposureTime
 import com.example.lucid400.film.RenderReport
 import com.example.lucid400.model.FilmCatalog
 import org.json.JSONArray
@@ -31,6 +32,11 @@ data class PhotoRecord(
     val seed: Int = 0,
     val warnings: List<String> = emptyList(),
     val reportJson: String? = null,
+    /** Favourite flag is owned by MediaRepository (URI-set backed), not by the embedded EXIF JSON. */
+    val favorite: Boolean = false,
+    /** Actual exposure metadata when the Camera2 result reported it. */
+    val iso: Int? = null,
+    val exposureTimeNs: Long? = null,
 ) {
     val isRaw: Boolean get() = pipeline == "RAW_DNG"
     val pipelineLabel: String
@@ -44,6 +50,16 @@ data class PhotoRecord(
             cameraModel.takeIf { it.isNotBlank() },
             lensLabel.takeIf { it.isNotBlank() },
         ).joinToString(" · ")
+    /** ISO read-out for the viewer, with a best-effort fallback for photos saved by older versions. */
+    val isoDisplay: String
+        get() = iso?.let { "ISO $it" }
+            ?: exposureLabel.split(" · ").firstOrNull { it.startsWith("ISO ") }
+            ?: "ISO —"
+    /** Shutter read-out for the viewer, with a best-effort fallback for older saved metadata. */
+    val shutterDisplay: String
+        get() = exposureTimeNs?.let { formatExposureTime(it) }
+            ?: exposureLabel.split(" · ").firstOrNull { it.isNotBlank() && !it.startsWith("ISO ") && it != "自动曝光" }
+            ?: "—"
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema", 1)
@@ -67,6 +83,8 @@ data class PhotoRecord(
         put("seed", seed)
         put("warnings", JSONArray(warnings))
         reportJson?.let { put("report", JSONObject(it)) }
+        iso?.let { put("iso", it) }
+        exposureTimeNs?.let { put("exposureTimeNs", it) }
     }
 
     companion object {
@@ -79,6 +97,10 @@ data class PhotoRecord(
             }
             val dngUri = if (json.has("dngUri") && !json.isNull("dngUri")) {
                 runCatching { Uri.parse(json.optString("dngUri")) }.getOrNull()
+            } else null
+            val iso = if (json.has("iso") && !json.isNull("iso")) json.optInt("iso").takeIf { it > 0 } else null
+            val exposureTimeNs = if (json.has("exposureTimeNs") && !json.isNull("exposureTimeNs")) {
+                json.optLong("exposureTimeNs").takeIf { it > 0L }
             } else null
             return PhotoRecord(
                 displayName = json.optString("displayName", ""),
@@ -100,6 +122,8 @@ data class PhotoRecord(
                 seed = json.optInt("seed", 0),
                 warnings = warnings,
                 reportJson = json.optJSONObject("report")?.toString(),
+                iso = iso,
+                exposureTimeNs = exposureTimeNs,
             )
         }
     }

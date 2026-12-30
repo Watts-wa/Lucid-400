@@ -29,11 +29,14 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BrandingWatermark
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterCenterFocus
+import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.FormatColorText
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Iso
@@ -110,6 +113,7 @@ private data class ChoiceOption(
 fun SettingsScreen(
     state: SettingsState,
     capabilities: DeviceCapabilities?,
+    frontCameraAvailable: Boolean,
     onBack: () -> Unit,
     onUpdate: ((SettingsState) -> SettingsState) -> Unit,
     onOpenEffects: () -> Unit,
@@ -133,6 +137,8 @@ fun SettingsScreen(
             val applied = if (min != null && max != null && max >= min) requested.coerceIn(min, max) else requested
             if (applied != requested) {
                 "胶卷 ISO $requested 超出镜头范围（${capabilities?.isoRange ?: "未知"}），固定 ISO 取最接近的 $applied"
+            } else if (state.proMode) {
+                "专业模式中 ISO 锁定为胶卷 ISO $requested；快门仍可自动或手动，ISO 不可手动调节"
             } else {
                 "已固定为胶卷 ISO $requested，仅靠快门时间调整曝光"
             }
@@ -149,6 +155,22 @@ fun SettingsScreen(
         !state.tapFocusEnabled -> "已关闭：仅使用相机自动对焦"
         capabilities != null && !capabilities.afRegionsSupported -> "已开启：当前镜头不支持点按对焦"
         else -> "已开启：点按取景画面选择对焦位置，随后继续自动对焦"
+    }
+    val mirrorFrontSubtitle = if (state.mirrorFrontCamera) {
+        "已开启：仅前置镜头的取景与成片左右镜像，后置镜头保持原样"
+    } else {
+        "已关闭：仅前置镜头可用；开启后取景与成片左右镜像，后置镜头不受影响"
+    }
+    val proModeSubtitle = when {
+        !state.proMode -> "开启后在取景器下方手动调整曝光补偿、快门与 ISO"
+        capabilities != null && !capabilities.manualSensorSupported ->
+            "已开启；当前镜头不支持手动 ISO / 快门，仅曝光补偿可用"
+        else -> "已开启；取景器下方可调曝光补偿、快门与 ISO，固定 ISO 开启时 ISO 锁定"
+    }
+    val cropLensSubtitle = if (!state.cropLensesEnabled) {
+        "关闭：焦段列表只显示镜头的原生焦段"
+    } else {
+        "开启：加入 35mm、50mm 裁切，有 70–90mm 长焦时再加入 100mm 裁切；成片分辨率降低，DNG 保留完整传感器画面"
     }
 
     Column(
@@ -167,6 +189,17 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp)
                 .padding(top = 10.dp, bottom = 28.dp),
         ) {
+            SectionLabel("专业")
+            SettingsGroup {
+                SettingToggleRow(
+                    icon = Icons.Rounded.CameraAlt,
+                    title = "专业模式",
+                    subtitle = proModeSubtitle,
+                    checked = state.proMode,
+                    onCheckedChange = { value -> onUpdate { it.copy(proMode = value) } },
+                )
+            }
+
             SectionLabel("拍摄")
             SettingsGroup {
                 SettingValueRow(
@@ -175,6 +208,14 @@ fun SettingsScreen(
                     subtitle = "成片会从传感器画面中央按此比例裁切",
                     value = state.aspect.label,
                     onClick = { dialog = SettingsDialogKind.ASPECT },
+                )
+                RowDivider(icon = true)
+                SettingToggleRow(
+                    icon = Icons.Rounded.Crop,
+                    title = "允许降低画质换取更多焦段",
+                    subtitle = cropLensSubtitle,
+                    checked = state.cropLensesEnabled,
+                    onCheckedChange = { value -> onUpdate { it.copy(cropLensesEnabled = value) } },
                 )
                 RowDivider(icon = true)
                 SettingToggleRow(
@@ -192,6 +233,16 @@ fun SettingsScreen(
                     checked = state.tapFocusEnabled,
                     onCheckedChange = { value -> onUpdate { it.copy(tapFocusEnabled = value) } },
                 )
+                if (frontCameraAvailable) {
+                    RowDivider(icon = true)
+                    SettingToggleRow(
+                        icon = Icons.Rounded.Flip,
+                        title = "前置镜头镜像",
+                        subtitle = mirrorFrontSubtitle,
+                        checked = state.mirrorFrontCamera,
+                        onCheckedChange = { value -> onUpdate { it.copy(mirrorFrontCamera = value) } },
+                    )
+                }
                 RowDivider(icon = true)
                 SettingToggleRow(
                     icon = Icons.Rounded.Save,
@@ -283,7 +334,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(22.dp))
             Text(
-                text = "Lucid 400  1.2.3  ·  开源软件（GPL-3.0-or-later）·  by Watts\n独立项目，与任何胶卷厂商无关联、未获授权或赞助。",
+                text = "Lucid 400  1.2.4  ·  开源软件（GPL-3.0-or-later）·  by Watts\n独立项目，与任何胶卷厂商无关联、未获授权或赞助。",
                 color = Muted.copy(alpha = 0.78f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.5.sp,
@@ -631,7 +682,7 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                CompactPill("v1.2.3")
+                CompactPill("v1.2.4")
                 CompactPill("19 款胶卷")
                 CompactPill("GPL-3.0")
                 CompactPill("by Watts")
@@ -661,13 +712,22 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 "点按对焦默认关闭。开启后点按取景画面选择对焦位置，约 3 秒后自动恢复连续对焦；关闭时仅使用相机自动对焦。"
             )
             AboutParagraph(
-                "固定 ISO 把传感器灵敏度锁定到当前胶卷的 ISO，只通过快门时间调整曝光。原生镜头切换只列出满足 RAW 与 800 万像素要求的镜头，按 35 mm 等效焦段命名，冷启动默认主摄。"
+                "专业模式在取景器下方提供曝光补偿、快门与 ISO 三个控制：可以用滑轨调整曝光补偿，用刻度拨盘选择快门速度和 ISO；固定 ISO 开启时 ISO 锁定，不能手动调节。"
             )
             AboutParagraph(
-                "闪光灯支持关闭、自动、开启三档，默认关闭。固定 ISO 开启时无法使用闪光灯；设备不支持闪光灯时按钮会禁用。"
+                "固定 ISO 把传感器灵敏度锁定到当前胶卷的 ISO，只通过快门时间调整曝光。原生焦段切换只列出满足 RAW 与 800 万像素要求的镜头，按 35 mm 等效焦段显示，冷启动默认主摄。"
             )
             AboutParagraph(
-                "异步暗房最多容纳 4 张照片：1 张冲洗中、3 张等待。相册可以查看冲洗进度；底片册支持缩放与拖动，单击画面可隐藏或显示全部界面，方便全屏看图。"
+                "「允许降低画质换取更多焦段」开启后，会以主摄增加 35mm、50mm 裁切；当存在 70–90mm 长焦且没有原生 100mm 时，再加入 100mm 裁切。裁切同时作用于取景画面与成片 JPEG，分辨率相应降低；保存的 DNG 仍是未经裁切的完整传感器画面。"
+            )
+            AboutParagraph(
+                "镜头下方保留一个小而轻的闪光开关，支持关闭、自动、开启三档，默认关闭。固定 ISO 或手动曝光开启时无法使用闪光灯；设备不支持闪光灯时开关会禁用。"
+            )
+            AboutParagraph(
+                "异步暗房最多容纳 4 张照片：1 张冲洗中、3 张等待。相册可以查看冲洗进度；总览的已冲洗卡片可以横向翻看照片，胶片集按最新在前列出全部照片并支持多选删除。底片册支持收藏、删除、缩放与拖动，单击画面可隐藏或显示全部界面。"
+            )
+            AboutParagraph(
+                "相册总览、胶片集与底片册会在显示期间定时重新读取 MediaStore，系统相册中删除的照片也会自动消失；删除前会先请求确认。"
             )
             AboutParagraph(
                 "水印可选 Lucid 签名、签名 + 日期、纯日期日期戳与胶片边框；文字有白色、橙色，签名名字默认 LUCID 400。"
@@ -684,7 +744,7 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             AboutSection("兼容与边界")
             HonestBlock("JPG 兼容模式", "设备或当前镜头没有可用 RAW 时进入该模式，界面、成片元数据与片边标记都会注明。")
             HonestBlock("风格化模拟", "成片是胶片风格模拟，不是胶卷厂商的官方 LUT，也不是物理级光谱还原。")
-            HonestBlock("设备支持", "RAW / DNG、固定 ISO、闪光灯、点按对焦与镜头列表由设备的 Camera2 能力决定；当前为单帧 RAW 显影，不含多帧 HDR 融合。")
+            HonestBlock("设备支持", "RAW / DNG、固定 ISO、专业模式的手动 ISO / 快门、闪光灯、点按对焦与焦段列表由设备的 Camera2 能力决定；当前为单帧 RAW 显影，不含多帧 HDR 融合。")
 
             AboutSection("开源许可")
             AboutParagraph(
@@ -698,7 +758,7 @@ fun AboutScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "LUCID 400  ·  v1.2.3  ·  19 STOCKS",
+                text = "LUCID 400  ·  v1.2.4  ·  19 STOCKS",
                 color = Muted.copy(alpha = 0.8f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.5.sp,

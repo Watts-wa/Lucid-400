@@ -181,6 +181,30 @@ object FilmMath {
     }
 
     /**
+     * EXIF orientation for an image whose pixels must be rotated by [rotationDegrees] and, when
+     * [mirrored] is true, horizontally flipped after that rotation. Used by the DNG writer so a
+     * front-camera mirror stays metadata-only and never rewrites the archived RAW samples.
+     */
+    fun exifOrientation(rotationDegrees: Int, mirrored: Boolean): Int {
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        return if (mirrored) {
+            when (rotation) {
+                90 -> 5   // transpose: rotate 90 CW, then flip horizontally
+                180 -> 4  // flip vertically: rotate 180, then flip horizontally
+                270 -> 7  // transverse: rotate 270 CW, then flip horizontally
+                else -> 2 // flip horizontally
+            }
+        } else {
+            when (rotation) {
+                90 -> 6   // rotate 90 CW
+                180 -> 3  // rotate 180
+                270 -> 8  // rotate 270 CW
+                else -> 1 // normal
+            }
+        }
+    }
+
+    /**
      * A 4x5 Android ColorMatrix-style approximation of the selected stock for the low-latency
      * viewfinder preview.  The viewfinder is fed by the camera's ISP YUV stream; the real capture
      * never uses this matrix.  It is only a scene preview hint, not the RAW render.

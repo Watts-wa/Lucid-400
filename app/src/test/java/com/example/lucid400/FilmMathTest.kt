@@ -4,9 +4,6 @@ import com.example.lucid400.film.FilmMath
 import com.example.lucid400.film.DevelopOptions
 import com.example.lucid400.camera.FocusMapping
 import com.example.lucid400.camera.FlashPolicy
-import com.example.lucid400.camera.LensIconKind
-import com.example.lucid400.camera.LensOption
-import com.example.lucid400.camera.lensIconKind
 import com.example.lucid400.model.FilmAspect
 import com.example.lucid400.model.FilmCatalog
 import com.example.lucid400.model.FlashMode
@@ -134,7 +131,10 @@ class FilmCatalogTest {
         assertEquals(FilmAspect.RATIO_3_2, SettingsState().aspect)
         assertEquals(WatermarkStyle.DATE_STAMP, SettingsState().watermark)
         assertFalse(SettingsState().saveRawDng)
+        assertFalse(SettingsState().proMode)
+        assertFalse(SettingsState().cropLensesEnabled)
         assertFalse(SettingsState().tapFocusEnabled)
+        assertFalse(SettingsState().mirrorFrontCamera)
         assertEquals(FlashMode.OFF, SettingsState().flashMode)
         assertEquals(FlashMode.AUTO, FlashMode.OFF.next())
         assertEquals(FlashMode.ON, FlashMode.AUTO.next())
@@ -151,6 +151,30 @@ class FilmCatalogTest {
         assertEquals(WatermarkInk.ORANGE, options.watermarkInk)
         assertEquals("Watts", options.signatureName)
         assertFalse(options.saveRawDng)
+    }
+
+    @Test
+    fun front_mirror_is_opt_in_and_maps_to_mirrored_exif_orientations() {
+        val options = DevelopOptions.from(
+            SettingsState(mirrorFrontCamera = true),
+            seed = 11,
+            isFrontFacing = true,
+            mirrorHorizontal = true,
+        )
+        assertTrue(options.mirrorHorizontal)
+        assertTrue(options.isFrontFacing)
+
+        // Unmirrored DNG orientation tags stay as before.
+        assertEquals(1, FilmMath.exifOrientation(0, mirrored = false))
+        assertEquals(6, FilmMath.exifOrientation(90, mirrored = false))
+        assertEquals(3, FilmMath.exifOrientation(180, mirrored = false))
+        assertEquals(8, FilmMath.exifOrientation(270, mirrored = false))
+        // Horizontal mirror after the capture rotation: 2 / 5 / 4 / 7.
+        assertEquals(2, FilmMath.exifOrientation(0, mirrored = true))
+        assertEquals(5, FilmMath.exifOrientation(90, mirrored = true))
+        assertEquals(4, FilmMath.exifOrientation(180, mirrored = true))
+        assertEquals(7, FilmMath.exifOrientation(270, mirrored = true))
+        assertEquals(2, FilmMath.exifOrientation(-360, mirrored = true))
     }
 
     @Test
@@ -171,30 +195,6 @@ class FilmCatalogTest {
         assertEquals(600, region[3] - region[1])
         assertTrue(region[0] >= 0 && region[1] >= 0)
         assertTrue(region[2] <= 4000 && region[3] <= 3000)
-    }
-
-    @Test
-    fun lens_icon_length_follows_the_focal_length_class() {
-        fun lens(name: String) = LensOption(
-            cameraId = "0",
-            displayName = name,
-            lensLabel = name,
-            focalLengthMm = 6f,
-            equivalentFocalLengthMm = 24f,
-            aperture = 1.8f,
-            rawSupported = true,
-            rawLabel = "RAW",
-            isoRange = "100–3200",
-            manualSensorSupported = false,
-            isFrontFacing = false,
-            eligible = true,
-            unsupportedReason = null,
-            capabilities = null,
-        )
-        assertEquals(LensIconKind.ULTRA_WIDE, lensIconKind(lens("超广角")))
-        assertEquals(LensIconKind.MAIN, lensIconKind(lens("主摄")))
-        assertEquals(LensIconKind.TELEPHOTO, lensIconKind(lens("长焦")))
-        assertEquals(LensIconKind.MAIN, lensIconKind(lens("前置")))
     }
 
     @Test

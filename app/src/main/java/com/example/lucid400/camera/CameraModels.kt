@@ -5,6 +5,8 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.util.Size
+import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class RawFormat(val label: String, val imageFormat: Int, val containerBits: Int) {
     RAW_SENSOR("RAW_SENSOR", android.graphics.ImageFormat.RAW_SENSOR, 16),
@@ -43,6 +45,13 @@ data class DeviceCapabilities(
     val isoRange: String,
     val isoMin: Int = 0,
     val isoMax: Int = 0,
+    /** Camera2 SENSOR_INFO_EXPOSURE_TIME_RANGE. Zero means the device did not report a usable range. */
+    val exposureTimeMinNs: Long = 0L,
+    val exposureTimeMaxNs: Long = 0L,
+    /** Camera2 CONTROL_AE_COMPENSATION_RANGE / STEP, kept in hardware steps. */
+    val aeCompensationMinSteps: Int = 0,
+    val aeCompensationMaxSteps: Int = 0,
+    val aeCompensationStep: Float = 0f,
     val manualSensorSupported: Boolean = false,
     /** Hardware LED flash reported for this camera. */
     val flashAvailable: Boolean = false,
@@ -76,6 +85,14 @@ data class LensOption(
     val eligible: Boolean,
     val unsupportedReason: String?,
     val capabilities: DeviceCapabilities?,
+    /** Stable id: native options use cameraId; software crops add a focal suffix. */
+    val id: String = cameraId,
+    /** True for a software crop of [capabilities]' camera rather than a physical lens. */
+    val isCrop: Boolean = false,
+    /** The native lens's equivalent focal length before the crop (same as equivalent for native). */
+    val baseEquivalentFocalLengthMm: Float? = equivalentFocalLengthMm,
+    /** Magnification relative to the source camera's full frame. 1.0 for a native lens. */
+    val cropFactor: Float = 1f,
 )
 
 data class CameraSelection(
@@ -86,6 +103,14 @@ data class CameraSelection(
     val rawFormat: RawFormat?,
     val jpegFormat: Boolean,
 )
+
+/** Short focal-length label used by the bottom-right focal button and the focal picker. */
+fun LensOption.focalLabel(): String {
+    val equivalent = equivalentFocalLengthMm?.takeIf { it.isFinite() && it > 0f }
+    if (equivalent != null) return "${equivalent.roundToInt()}mm"
+    val physical = focalLengthMm?.takeIf { it.isFinite() && it > 0f } ?: return "—"
+    return String.format(Locale.US, "%.1fmm", physical)
+}
 
 data class LensShadingData(
     val width: Int,
@@ -178,8 +203,8 @@ fun cfaArrangementName(cfa: Int): String = when (cfa) {
 }
 
 fun captureResultExposureLabel(result: CaptureResult): String {
-    val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-    val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+    val exposure = captureResultExposureTimeNs(result)
+    val iso = captureResultIso(result)
     return buildString {
         if (iso != null) append("ISO $iso")
         if (exposure != null && exposure > 0) {
@@ -188,6 +213,12 @@ fun captureResultExposureLabel(result: CaptureResult): String {
         }
     }.ifEmpty { "自动曝光" }
 }
+
+fun captureResultIso(result: CaptureResult): Int? =
+    result.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }
+
+fun captureResultExposureTimeNs(result: CaptureResult): Long? =
+    result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }
 
 fun formatExposureTime(ns: Long): String {
     val seconds = ns / 1_000_000_000.0

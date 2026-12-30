@@ -49,10 +49,11 @@ object CameraDetector {
         // Debug-only QA switch: relaxes the 8 MP lens-switch threshold so low-resolution emulator
         // cameras can exercise successful lens switching and fixed-ISO paths. Ignored in release.
         val minSwitchPixels = if (relaxLensEligibility(context)) 1_000_000L else MIN_SWITCH_RAW_PIXELS
+        val forceManual = forceManualSensor(context)
         return try {
             val ids = manager.cameraIdList
             val all = ids.mapNotNull { id ->
-                runCatching { inspect(manager, id, allowRaw) }
+                runCatching { inspect(manager, id, allowRaw, forceManual) }
                     .onFailure { Log.w(TAG, "inspect $id failed", it) }
                     .getOrNull()
             }
@@ -157,7 +158,11 @@ object CameraDetector {
     fun selectById(context: Context, cameraId: String): CameraSelection? {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
         return try {
-            inspect(manager, cameraId, allowRaw = !forceJpegCompat(context))
+            inspect(
+                manager, cameraId,
+                allowRaw = !forceJpegCompat(context),
+                forceManualSensor = forceManualSensor(context),
+            )
         } catch (e: Exception) {
             Log.e(TAG, "select $cameraId failed", e)
             null
@@ -188,7 +193,24 @@ object CameraDetector {
         }.getOrDefault(false)
     }
 
-    private fun inspect(manager: CameraManager, cameraId: String, allowRaw: Boolean = true): CameraSelection? {
+    /**
+     * Debug-only QA switch: `adb shell settings put global lucid_force_manual 1` makes a LIMITED
+     * emulator camera advertise manual sensor support, so the pro shutter/ISO dials can be exercised
+     * in UI tests. Release builds ignore it.
+     */
+    private fun forceManualSensor(context: Context): Boolean {
+        if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return false
+        return runCatching {
+            Settings.Global.getInt(context.contentResolver, "lucid_force_manual", 0) == 1
+        }.getOrDefault(false)
+    }
+
+    private fun inspect(
+        manager: CameraManager,
+        cameraId: String,
+        allowRaw: Boolean = true,
+        forceManualSensor: Boolean = false,
+    ): CameraSelection? {
         val chars = manager.getCameraCharacteristics(cameraId)
         val facing = chars.get(CameraCharacteristics.LENS_FACING)
         if (facing == CameraCharacteristics.LENS_FACING_EXTERNAL) return null
@@ -196,7 +218,8 @@ object CameraDetector {
             ?: return null
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         val rawCapability = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
-        val manualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        val manualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) ||
+            forceManualSensor
         val backward = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
         val hardwareLevelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
         val hardware = hardwareLevelName(hardwareLevelInt)
@@ -256,6 +279,10 @@ object CameraDetector {
         }
         val isoRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val isoRange = isoRangeObj?.let { "${it.lower}–${it.upper}" } ?: "未知"
+        val exposureRangeObj = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val aeCompRangeObj = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val aeCompStepObj = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val aeCompStep = aeCompStepObj?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: 0f
         val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
         val afRegionsSupported = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0 &&
             afModes?.any { it != CaptureRequest.CONTROL_AF_MODE_OFF } == true
@@ -298,6 +325,13 @@ object CameraDetector {
             isoRange = isoRange,
             isoMin = isoRangeObj?.lower ?: 100,
             isoMax = isoRangeObj?.upper ?: 3200,
+            exposureTimeMinNs = exposureRangeObj?.lower?.takeIf { it > 0L }
+                ?: if (forceManualSensor) 100_000L else 0L,
+            exposureTimeMaxNs = exposureRangeObj?.upper?.takeIf { it > 0L }
+                ?: if (forceManualSensor) 1_000_000_000L else 0L,
+            aeCompensationMinSteps = aeCompRangeObj?.lower ?: 0,
+            aeCompensationMaxSteps = aeCompRangeObj?.upper ?: 0,
+            aeCompensationStep = aeCompStep,
             manualSensorSupported = manualSensor,
             flashAvailable = flashAvailable,
             afRegionsSupported = afRegionsSupported,

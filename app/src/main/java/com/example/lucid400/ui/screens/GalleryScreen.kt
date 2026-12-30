@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -42,6 +43,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
@@ -74,10 +78,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
@@ -88,6 +97,8 @@ import com.example.lucid400.data.MediaRepository
 import com.example.lucid400.data.PhotoRecord
 import com.example.lucid400.model.FilmCatalog
 import com.example.lucid400.ui.components.FilmCanisterIcon
+import com.example.lucid400.ui.components.DeleteConfirmDialog
+import com.example.lucid400.ui.components.GalleryAutoRefresh
 import com.example.lucid400.ui.theme.Amber
 import com.example.lucid400.ui.theme.GlassLight
 import com.example.lucid400.ui.theme.Ink
@@ -103,19 +114,25 @@ import kotlin.math.min
 private const val MAX_GALLERY_ZOOM = 4f
 
 /**
- * In-app contact sheet. Pure black canvas, horizontal paging between Lucid 400 frames, and a
- * translucent information window pinned to the bottom with a button to the phone's own gallery.
+ * In-app contact sheet. Pure black canvas, horizontal paging between Lucid 400 frames, and an
+ * unframed information block pinned to the bottom with system-gallery, favourite and delete actions.
  */
 @Composable
 fun GalleryScreen(
     photos: List<PhotoRecord>,
+    initialPhotoUri: Uri?,
     onBack: () -> Unit,
+    onToggleFavorite: (PhotoRecord) -> Unit,
+    onDeletePhoto: (PhotoRecord) -> Unit,
+    onRefreshGallery: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    GalleryAutoRefresh(onRefreshGallery)
     val context = LocalContext.current
     val view = LocalView.current
     val activity = remember(context) { context.findActivity() }
     var chromeVisible by remember { mutableStateOf(true) }
+    var deleteTarget by remember { mutableStateOf<PhotoRecord?>(null) }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -126,7 +143,10 @@ fun GalleryScreen(
             return@Box
         }
 
-        val pagerState = rememberPagerState(initialPage = 0, pageCount = { photos.size })
+        val initialIndex = remember {
+            photos.indexOfFirst { it.uri == initialPhotoUri }.takeIf { it >= 0 } ?: 0
+        }
+        val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { photos.size })
         LaunchedEffect(photos.size) {
             if (photos.isEmpty()) return@LaunchedEffect
             if (pagerState.currentPage >= photos.size) {
@@ -162,6 +182,7 @@ fun GalleryScreen(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
             pageSpacing = 12.dp,
+            key = { page -> photos.getOrNull(page)?.uri ?: page },
         ) { page ->
             val photo = photos.getOrNull(page) ?: return@HorizontalPager
             GalleryPage(
@@ -257,8 +278,21 @@ fun GalleryScreen(
                         Toast.makeText(context, "无法打开系统相册：${t.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
                     }
                 },
+                onToggleFavorite = { onToggleFavorite(currentPhoto) },
+                onDelete = { deleteTarget = currentPhoto },
             )
         }
+    }
+
+    deleteTarget?.let { target ->
+        DeleteConfirmDialog(
+            photoCount = 1,
+            onConfirm = {
+                deleteTarget = null
+                onDeletePhoto(target)
+            },
+            onDismiss = { deleteTarget = null },
+        )
     }
 }
 
@@ -400,28 +434,23 @@ private fun GalleryPage(
 private fun GalleryInfoPanel(
     photo: PhotoRecord,
     onOpenSystemGallery: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val film = FilmCatalog.byId(photo.filmId)
-    val shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val shadowStyle = TextStyle(
+        shadow = Shadow(
+            color = Color.Black.copy(alpha = 0.88f),
+            offset = Offset(0f, 1.5f),
+            blurRadius = 8f,
+        )
+    )
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color(0xF01F1C18), Color(0xF50D0C0A)),
-                )
-            )
-            .border(
-                width = 1.dp,
-                brush = Brush.verticalGradient(
-                    listOf(Paper.copy(alpha = 0.28f), Paper.copy(alpha = 0.05f))
-                ),
-                shape = shape,
-            )
             .navigationBarsPadding()
-            .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 12.dp),
+            .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -430,113 +459,122 @@ private fun GalleryInfoPanel(
             FilmCanisterIcon(
                 film = film,
                 large = true,
-                modifier = Modifier.width(60.dp).height(60.dp),
+                modifier = Modifier.width(58.dp).height(58.dp),
             )
             Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1.05f)) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = photo.filmName.ifBlank { film.label },
                     color = Paper,
                     fontFamily = FontFamily.Serif,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    lineHeight = 22.sp,
-                    maxLines = 2,
+                    fontSize = 21.sp,
+                    lineHeight = 25.sp,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    style = shadowStyle,
                 )
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "${film.type.label}  ·  ISO ${film.iso}",
+                    text = "${film.type.label}  ·  标称 ISO ${film.iso}",
                     color = PaperDim,
                     fontSize = 10.5.sp,
                     letterSpacing = 0.2.sp,
                     maxLines = 1,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = photo.cameraLine.ifBlank { "Lucid 400 · ${photo.aspect}" },
-                    color = Muted,
-                    fontSize = 9.5.sp,
-                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    style = shadowStyle,
                 )
             }
-            Spacer(Modifier.width(10.dp))
-            Column(
-                modifier = Modifier.weight(0.95f),
-                horizontalAlignment = Alignment.End,
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = photo.pipelineLabel,
+            color = if (photo.isRaw) com.example.lucid400.ui.theme.Moss else if (photo.pipeline == "UNKNOWN") Muted else Warning,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            letterSpacing = 0.3.sp,
+            maxLines = 1,
+            style = shadowStyle,
+        )
+        Spacer(Modifier.height(12.dp))
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val systemButtonWidth = maxWidth * 0.49f
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = photo.exposureLabel.ifBlank { "自动曝光" },
-                    color = Paper,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.sp,
-                    letterSpacing = 0.2.sp,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = photo.pipelineLabel,
-                    color = if (photo.isRaw) com.example.lucid400.ui.theme.Moss else if (photo.pipeline == "UNKNOWN") Muted else Warning,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
-                    letterSpacing = 0.3.sp,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = buildString {
-                        append(photo.aspect)
-                        if (photo.width > 0 && photo.height > 0) {
-                            append("  ·  ${photo.width}×${photo.height}")
-                        }
-                    },
-                    color = Muted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                    letterSpacing = 0.2.sp,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                )
-                if (photo.presetVersion.isNotBlank()) {
-                    Spacer(Modifier.height(2.dp))
+                Button(
+                    onClick = onOpenSystemGallery,
+                    modifier = Modifier.width(systemButtonWidth).height(46.dp),
+                    shape = RoundedCornerShape(15.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Paper, contentColor = Ink),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "PRESET v${photo.presetVersion}",
-                        color = Muted.copy(alpha = 0.8f),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.sp,
-                        letterSpacing = 0.6.sp,
-                        textAlign = TextAlign.End,
+                        text = "在系统相册中查看",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 0.1.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Spacer(Modifier.weight(1f))
+                CirclePhotoAction(
+                    icon = if (photo.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = if (photo.favorite) "取消收藏" else "收藏",
+                    tint = if (photo.favorite) Amber else Paper,
+                    onClick = onToggleFavorite,
+                )
+                Spacer(Modifier.width(10.dp))
+                CirclePhotoAction(
+                    icon = Icons.Rounded.DeleteOutline,
+                    contentDescription = "删除照片",
+                    tint = Paper,
+                    onClick = onDelete,
+                )
             }
         }
-        Spacer(Modifier.height(12.dp))
-        Button(
-            onClick = onOpenSystemGallery,
-            modifier = Modifier.fillMaxWidth().height(46.dp),
-            shape = RoundedCornerShape(15.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Paper, contentColor = Ink),
-            contentPadding = PaddingValues(horizontal = 18.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.OpenInNew,
-                contentDescription = null,
-                modifier = Modifier.size(17.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "在系统相册中查看这张照片",
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.5.sp,
-                letterSpacing = 0.2.sp,
-            )
-        }
+    }
+}
+
+@Composable
+private fun CirclePhotoAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.16f))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+            .semantics {
+                this.contentDescription = contentDescription
+                role = androidx.compose.ui.semantics.Role.Button
+            }
+            .clickable(
+                role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = contentDescription,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }
 

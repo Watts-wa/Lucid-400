@@ -28,6 +28,7 @@ import com.example.lucid400.model.FlashMode
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Camera2 owner: probes a RAW/DNG capable back camera, keeps a low-latency YUV preview alive and
@@ -49,6 +50,7 @@ class CameraController(
         fun onCaptureFailed(message: String)
         fun onTapFocusUnavailable(message: String) {}
         fun onFlashFallback(message: String) {}
+        fun onExposureReadoutChanged(readout: ExposureReadout) {}
     }
 
     private sealed interface PendingFrame {
@@ -90,11 +92,16 @@ class CameraController(
     private var pendingFrame: PendingFrame? = null
     private var pendingResult: TotalCaptureResult? = null
 
-    // Fixed-ISO mode: AE is switched off, sensitivity is locked to the film's ISO, and only the
-    // exposure time is metered from preview luminance. desiredFixedIso is kept even while closed.
+    // Exposure ownership. Camera2 AE is used only while both ISO and shutter are automatic. Every
+    // manual combination switches AE off and either locks both values or runs a small luminance
+    // metering loop for whichever value is still automatic. desiredFixedIso/proConfig are retained
+    // while the camera is closed so a session can restore the exact controls.
     private var desiredFixedIso: Int? = null
-    private var activeFixedIso: Int? = null
-    private var manualExposureNs = 0L
+    private var proConfig = ProExposureConfig()
+    private var activeManualIso: Int? = null
+    private var activeManualShutterNs: Long? = null
+    private var autoShutterExposureNs = 0L
+    private var autoIso = 0
     private var lastAeExposureNs = 0L
     private var lastAeIso = 0
     private var lastAeState: Int? = null
@@ -102,6 +109,11 @@ class CameraController(
     private var isoMax = 3200
     private var exposureMinNs = 100_000L
     private var exposureMaxNs = MAX_FIXED_ISO_EXPOSURE_NS
+    private var aeCompMinSteps = 0
+    private var aeCompMaxSteps = 0
+    private var aeCompStep = 0f
+    private var publishedExposureNs = 0L
+    private var publishedIso = 0
 
     // Flash: only AE-controlled modes are used, and every non-off shot runs the Camera2 AE
     // precapture sequence first. Flash is never combined with manual (fixed-ISO) exposure.
@@ -154,6 +166,15 @@ class CameraController(
         cameraHandler.post { setFixedIsoInternal(iso) }
     }
 
+    /**
+     * Apply the in-memory pro exposure choices. [ProExposureConfig.iso] is ignored while a fixed
+     * film ISO is active; [ProExposureConfig.shutterNs] is ignored while pro mode is disabled.
+     */
+    fun setProExposure(config: ProExposureConfig) {
+        if (released) return
+        cameraHandler.post { setProExposureInternal(config) }
+    }
+
     /** Update the user's flash preference. OFF is the default and leaves the capture path unchanged. */
     fun setFlashMode(mode: FlashMode) {
         if (released) return
@@ -196,19 +217,36 @@ class CameraController(
         selection = selected
         isoMin = selected.capabilities.isoMin.takeIf { it > 0 } ?: 100
         isoMax = selected.capabilities.isoMax.takeIf { it >= isoMin } ?: 3200
+        exposureMinNs = selected.capabilities.exposureTimeMinNs.takeIf { it > 0L } ?: 100_000L
+        exposureMaxNs = selected.capabilities.exposureTimeMaxNs
+            .takeIf { it >= exposureMinNs } ?: MAX_FIXED_ISO_EXPOSURE_NS
+        aeCompMinSteps = selected.capabilities.aeCompensationMinSteps
+        aeCompMaxSteps = selected.capabilities.aeCompensationMaxSteps
+        aeCompStep = selected.capabilities.aeCompensationStep
         runCatching {
             val chars = manager.getCameraCharacteristics(cameraId)
             val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             if (range != null && range.lower > 0 && range.upper > range.lower) {
                 exposureMinNs = range.lower
-                exposureMaxNs = minOf(range.upper, MAX_FIXED_ISO_EXPOSURE_NS).coerceAtLeast(exposureMinNs)
+                exposureMaxNs = range.upper.coerceAtLeast(exposureMinNs)
             }
+            val aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            if (aeRange != null) {
+                aeCompMinSteps = aeRange.lower
+                aeCompMaxSteps = aeRange.upper
+            }
+            aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                ?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: aeCompStep
         }
-        activeFixedIso = null
-        manualExposureNs = 0L
+        activeManualIso = null
+        activeManualShutterNs = null
+        autoShutterExposureNs = 0L
+        autoIso = 0
         lastAeExposureNs = 0L
         lastAeIso = 0
         lastAeState = null
+        publishedExposureNs = 0L
+        publishedIso = 0
         val chars = runCatching { manager.getCameraCharacteristics(cameraId) }.getOrNull()
         selectedAfMode = chooseAfMode(chars)
         availableAfModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
@@ -298,7 +336,7 @@ class CameraController(
                     }
                     captureSession = session
                     try {
-                        prepareFixedIsoForSession()
+                        prepareExposureForSession()
                         val request = buildPreviewRequest(camera, preview.surface, sel)
                         previewRequest = request
                         session.setRepeatingRequest(request, previewCaptureCallback, cameraHandler)
@@ -364,18 +402,7 @@ class CameraController(
         } else {
             builder.trySet(CaptureRequest.CONTROL_AF_MODE, selectedAfMode)
         }
-        val fixedIso = activeFixedIso
-        val flash = effectiveFlashMode()
-        if (fixedIso != null && manualExposureNs > 0L) {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            builder.trySet(CaptureRequest.SENSOR_SENSITIVITY, fixedIso)
-            builder.trySet(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
-        } else if (flash != FlashMode.OFF) {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, flashAeMode(flash))
-            builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-        } else {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        }
+        applyExposureRequest(builder, effectiveFlashMode())
         if (aePrecaptureTrigger != null) {
             builder.trySet(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, aePrecaptureTrigger)
         }
@@ -404,18 +431,7 @@ class CameraController(
         } else {
             builder.trySet(CaptureRequest.CONTROL_AF_MODE, selectedAfMode)
         }
-        val fixedIso = activeFixedIso
-        if (fixedIso != null && manualExposureNs > 0L) {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            builder.trySet(CaptureRequest.SENSOR_SENSITIVITY, fixedIso)
-            builder.trySet(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
-        } else if (flashForShot != FlashMode.OFF) {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, flashAeMode(flashForShot))
-            builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-        } else {
-            builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        }
-        builder.trySet(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+        applyExposureRequest(builder, flashForShot)
         builder.trySet(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
         // These two make the metadata needed by our RAW pipeline available in TotalCaptureResult.
         builder.trySet(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
@@ -469,36 +485,99 @@ class CameraController(
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Fixed-ISO auto-shutter metering
+    // Exposure policy: AE, fixed/manual ISO + auto shutter, manual shutter + auto ISO, or fully manual
     // ---------------------------------------------------------------------------------------------
 
     private fun setFixedIsoInternal(iso: Int?) {
+        if (desiredFixedIso == iso) return
         desiredFixedIso = iso
-        val caps = selection?.capabilities
-        val previous = activeFixedIso
-        val previousExposure = manualExposureNs
-        val newActive = if (iso != null && caps?.manualSensorSupported == true && cameraDevice != null) {
-            iso.coerceIn(isoMin, isoMax)
-        } else null
-        if (newActive == null) {
-            activeFixedIso = null
-            manualExposureNs = 0L
-            // Returning to auto AE: restart preview so the camera resumes its own metering.
-            if (previous != null) restartPreviewIfActive()
-            return
+        updateExposureControls(restart = true)
+    }
+
+    private fun setProExposureInternal(config: ProExposureConfig) {
+        if (proConfig == config) return
+        proConfig = config
+        updateExposureControls(restart = true)
+    }
+
+    private fun desiredManualIso(): Int? {
+        val caps = selection?.capabilities ?: return null
+        if (!caps.manualSensorSupported) return null
+        desiredFixedIso?.let { return it.coerceIn(isoMin, isoMax) }
+        if (!proConfig.enabled) return null
+        val requested = proConfig.iso ?: return null
+        val values = ProExposurePolicy.isoValues(caps)
+        if (values.isEmpty()) return requested.coerceIn(isoMin, isoMax)
+        return values.getOrNull(ProExposurePolicy.nearestIsoIndex(values, requested))
+    }
+
+    private fun desiredManualShutter(): Long? {
+        val caps = selection?.capabilities ?: return null
+        if (!caps.manualSensorSupported || !proConfig.enabled) return null
+        val requested = proConfig.shutterNs ?: return null
+        val values = ProExposurePolicy.shutterValuesNs(caps)
+        if (values.isEmpty()) return requested.coerceIn(exposureMinNs, exposureMaxNs)
+        return values.getOrNull(ProExposurePolicy.nearestShutterIndex(values, requested))
+    }
+
+    private fun hasManualExposure(): Boolean =
+        activeManualIso != null || activeManualShutterNs != null
+
+    private fun clampAutoShutterExposure(ns: Long): Long {
+        val max = if (proConfig.enabled) exposureMaxNs else minOf(exposureMaxNs, MAX_FIXED_ISO_EXPOSURE_NS)
+        return ns.coerceIn(exposureMinNs, max.coerceAtLeast(exposureMinNs))
+    }
+
+    private fun initialAutoShutterFor(iso: Int): Long {
+        val requested = if (lastAeExposureNs > 0L && lastAeIso > 0) {
+            (lastAeExposureNs.toDouble() * lastAeIso / iso).toLong()
+        } else {
+            START_FIXED_ISO_EXPOSURE_NS * 100L / iso.coerceAtLeast(1)
         }
-        if (newActive == previous) return
-        activeFixedIso = newActive
-        manualExposureNs = clampExposure(
-            when {
-                previous != null && previousExposure > 0L ->
-                    (previousExposure.toDouble() * previous / newActive).toLong()
-                lastAeExposureNs > 0L && lastAeIso > 0 ->
-                    (lastAeExposureNs.toDouble() * lastAeIso / newActive).toLong()
-                else -> (START_FIXED_ISO_EXPOSURE_NS * 100L / newActive)
+        return clampAutoShutterExposure(requested)
+    }
+
+    private fun initialAutoIso(seed: Int?): Int {
+        val caps = selection?.capabilities
+        val values = ProExposurePolicy.isoValues(caps)
+        val wanted = (seed ?: lastAeIso.takeIf { it > 0 } ?: isoMin).coerceIn(isoMin, isoMax)
+        if (values.isEmpty()) return wanted
+        return values.getOrNull(ProExposurePolicy.nearestIsoIndex(values, wanted)) ?: wanted
+    }
+
+    /**
+     * Recompute the two manual values from fixed ISO + pro settings. When one side remains
+     * automatic, seed its metering loop from the last AE result or the previous manual value.
+     */
+    private fun updateExposureControls(restart: Boolean) {
+        val previousIso = activeManualIso
+        val previousShutter = activeManualShutterNs
+        val previousAutoShutter = autoShutterExposureNs
+        val previousAutoIso = autoIso
+        val newIso = desiredManualIso()
+        val newShutter = desiredManualShutter()
+        activeManualIso = newIso
+        activeManualShutterNs = newShutter
+
+        if (newIso != null && newShutter == null) {
+            autoShutterExposureNs = when {
+                previousIso != null && previousShutter == null &&
+                    previousIso != newIso && previousAutoShutter > 0L ->
+                    clampAutoShutterExposure((previousAutoShutter.toDouble() * previousIso / newIso).toLong())
+                previousIso == newIso && previousShutter == null && previousAutoShutter > 0L ->
+                    clampAutoShutterExposure(previousAutoShutter)
+                else -> initialAutoShutterFor(newIso)
             }
-        )
-        restartPreviewIfActive()
+        }
+        if (newIso == null && newShutter != null) {
+            autoIso = when {
+                previousIso != null -> initialAutoIso(previousIso)
+                previousShutter != null && previousAutoIso > 0 -> initialAutoIso(previousAutoIso)
+                else -> initialAutoIso(null)
+            }
+        }
+        publishExposureReadout()
+        if (restart) restartPreviewIfActive()
     }
 
     private fun setFlashModeInternal(mode: FlashMode) {
@@ -508,8 +587,8 @@ class CameraController(
     }
 
     /**
-     * Flash is only used when the camera has an LED and AE is available. Manual fixed-ISO exposure
-     * owns CONTROL_AE_MODE (OFF), so flash modes are intentionally disabled in that mode.
+     * Flash is only used when the camera has an LED and AE is available. Every manual exposure path
+     * owns CONTROL_AE_MODE (OFF), so flash modes are intentionally disabled there.
      */
     private fun effectiveFlashMode(): FlashMode {
         return FlashPolicy.effective(
@@ -517,7 +596,7 @@ class CameraController(
             flashAvailable = flashAvailable,
             autoSupported = flashAutoSupported,
             onSupported = flashOnSupported,
-            fixedIsoActive = activeFixedIso != null,
+            manualExposureActive = hasManualExposure(),
             suppressed = flashSuppressedForCapture,
         )
     }
@@ -526,6 +605,45 @@ class CameraController(
         FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
         FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
         FlashMode.OFF -> CaptureRequest.CONTROL_AE_MODE_ON
+    }
+
+    /**
+     * Applies the currently chosen exposure to a preview or still request. A request never mixes
+     * Camera2 AE with SENSOR_* manual keys: as soon as either value is manual, AE is switched off and
+     * the other (automatic) value is supplied by our luminance metering loop.
+     */
+    private fun applyExposureRequest(builder: CaptureRequest.Builder, flash: FlashMode) {
+        val manualIso = activeManualIso
+        val manualShutter = activeManualShutterNs
+        if (manualIso != null || manualShutter != null) {
+            val iso = manualIso
+                ?: autoIso.takeIf { it > 0 }
+                ?: isoMin.coerceAtLeast(1)
+            val exposure = manualShutter
+                ?: autoShutterExposureNs.takeIf { it > 0L }
+                ?: clampAutoShutterExposure(START_FIXED_ISO_EXPOSURE_NS)
+            builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            builder.trySet(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            builder.trySet(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+            builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+        } else {
+            if (flash != FlashMode.OFF) {
+                builder.trySet(CaptureRequest.CONTROL_AE_MODE, flashAeMode(flash))
+                builder.trySet(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            } else {
+                builder.trySet(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            applyAeCompensation(builder)
+        }
+    }
+
+    private fun applyAeCompensation(builder: CaptureRequest.Builder) {
+        if (aeCompStep <= 0f) return
+        val ev = if (proConfig.enabled && !proConfig.evAuto) proConfig.ev else 0f
+        val raw = (ev / aeCompStep).roundToInt()
+        val low = minOf(aeCompMinSteps, aeCompMaxSteps)
+        val high = maxOf(aeCompMinSteps, aeCompMaxSteps)
+        builder.trySet(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, raw.coerceIn(low, high))
     }
 
     private fun setTapFocusEnabledInternal(enabled: Boolean) {
@@ -605,37 +723,71 @@ class CameraController(
         restartPreviewIfActive()
     }
 
-    private fun prepareFixedIsoForSession() {
-        val target = desiredFixedIso
-        val caps = selection?.capabilities
-        if (target == null || caps == null || !caps.manualSensorSupported) {
-            activeFixedIso = null
-            manualExposureNs = 0L
-            return
-        }
-        val iso = target.coerceIn(isoMin, isoMax)
-        activeFixedIso = iso
-        val initial = if (lastAeExposureNs > 0L && lastAeIso > 0) {
-            (lastAeExposureNs.toDouble() * lastAeIso / iso).toLong()
-        } else {
-            START_FIXED_ISO_EXPOSURE_NS * 100L / iso
-        }
-        manualExposureNs = clampExposure(initial)
+    private fun prepareExposureForSession() {
+        activeManualIso = null
+        activeManualShutterNs = null
+        autoShutterExposureNs = 0L
+        autoIso = 0
+        updateExposureControls(restart = false)
     }
 
     private fun onPreviewMetering(generation: Int, meanLuma: Float) {
-        if (generation != openGeneration || activeFixedIso == null || capturing) return
+        if (generation != openGeneration || capturing) return
         if (meanLuma < 2f) return
-        // Auto-shutter only: scale exposure time toward a mid-grey preview luminance. The ISO is
-        // never changed here, so the saved frame stays aligned with the selected film stock.
-        val ratio = (TARGET_PREVIEW_LUMA / meanLuma).coerceIn(0.5f, 2.0f)
-        val factor = ratio.toDouble().pow(METERING_GAIN).toFloat()
-        if (factor in 0.965f..1.035f) return
-        val newExposure = clampExposure((manualExposureNs * factor).toLong())
-        if (newExposure != manualExposureNs) {
-            manualExposureNs = newExposure
-            restartPreviewIfActive()
+        val manualIso = activeManualIso
+        val manualShutter = activeManualShutterNs
+        when {
+            // Manual ISO + automatic shutter (this also covers the legacy fixed-ISO mode).
+            manualIso != null && manualShutter == null -> {
+                val target = currentTargetLuma()
+                val ratio = (target / meanLuma).coerceIn(0.5f, 2.0f)
+                val factor = ratio.toDouble().pow(METERING_GAIN).toFloat()
+                if (factor in 0.965f..1.035f) return
+                val newExposure = clampAutoShutterExposure((autoShutterExposureNs * factor).toLong())
+                if (newExposure != autoShutterExposureNs) {
+                    autoShutterExposureNs = newExposure
+                    publishExposureReadout()
+                    restartPreviewIfActive()
+                }
+            }
+            // Automatic ISO + manual shutter: move along the same hardware ISO ticks used by the UI.
+            manualIso == null && manualShutter != null -> {
+                val caps = selection?.capabilities ?: return
+                val values = ProExposurePolicy.isoValues(caps)
+                if (values.isEmpty()) return
+                val target = currentTargetLuma()
+                val ratio = (target / meanLuma).coerceIn(0.5f, 2.0f)
+                val factor = ratio.toDouble().pow(METERING_GAIN).toFloat()
+                if (factor in 0.965f..1.035f) return
+                val raw = (autoIso.coerceAtLeast(isoMin) * factor)
+                    .roundToInt().coerceIn(isoMin, isoMax)
+                val newIso = values.getOrNull(ProExposurePolicy.nearestIsoIndex(values, raw)) ?: raw
+                if (newIso != autoIso) {
+                    autoIso = newIso
+                    publishExposureReadout()
+                    restartPreviewIfActive()
+                }
+            }
+            // Both automatic (Camera2 AE) or both manual: nothing to meter.
+            else -> Unit
         }
+    }
+
+    private fun currentTargetLuma(): Float =
+        ProExposurePolicy.targetPreviewLuma(if (proConfig.enabled && !proConfig.evAuto) proConfig.ev else 0f)
+
+    /** Rounds and posts the exposure actually requested for the next frame. */
+    private fun publishExposureReadout() {
+        val iso = activeManualIso
+            ?: if (activeManualShutterNs != null) autoIso.takeIf { it > 0 } else lastAeIso.takeIf { it > 0 }
+        val exposure = activeManualShutterNs
+            ?: if (activeManualIso != null) autoShutterExposureNs.takeIf { it > 0L }
+            else lastAeExposureNs.takeIf { it > 0L }
+        if (iso == publishedIso && exposure == publishedExposureNs) return
+        publishedIso = iso ?: 0
+        publishedExposureNs = exposure ?: 0L
+        val readout = ExposureReadout(iso = iso, exposureTimeNs = exposure)
+        post { listener.onExposureReadoutChanged(readout) }
     }
 
     private fun restartPreviewIfActive() {
@@ -652,8 +804,6 @@ class CameraController(
         }
     }
 
-    private fun clampExposure(ns: Long): Long = ns.coerceIn(exposureMinNs, exposureMaxNs)
-
     private val previewCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
@@ -662,7 +812,7 @@ class CameraController(
         ) {
             // Remember the last automatic exposure so switching to fixed ISO starts close to correct.
             lastAeState = result.get(CaptureResult.CONTROL_AE_STATE)
-            if (activeFixedIso == null) {
+            if (!hasManualExposure()) {
                 val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
                 if (exposure != null && exposure > 0L && iso != null && iso > 0) {
@@ -670,6 +820,7 @@ class CameraController(
                     lastAeIso = iso
                 }
             }
+            publishExposureReadout()
             if (awaitingPrecapture) {
                 when (val aeState = result.get(CaptureResult.CONTROL_AE_STATE)) {
                     null -> completePrecaptureAndCapture()
@@ -949,11 +1100,15 @@ class CameraController(
         pendingFrame = null
         pendingResult = null
         previewRequest = null
-        activeFixedIso = null
-        manualExposureNs = 0L
+        activeManualIso = null
+        activeManualShutterNs = null
+        autoShutterExposureNs = 0L
+        autoIso = 0
         lastAeExposureNs = 0L
         lastAeIso = 0
         lastAeState = null
+        publishedExposureNs = 0L
+        publishedIso = 0
         tapAfMode = null
         tapAfRegion = null
         cancelTapFocusResume()
@@ -1040,7 +1195,6 @@ class CameraController(
         private const val PREVIEW_MIN_INTERVAL_NS = 33_000_000L
         private const val MAX_FIXED_ISO_EXPOSURE_NS = 100_000_000L
         private const val START_FIXED_ISO_EXPOSURE_NS = 10_000_000L
-        private const val TARGET_PREVIEW_LUMA = 112f
         private const val METERING_GAIN = 0.42
         private const val TAP_FOCUS_RESUME_MS = 3_000L
         private const val AE_PRECAPTURE_TIMEOUT_MS = 2_000L

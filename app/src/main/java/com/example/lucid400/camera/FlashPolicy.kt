@@ -10,10 +10,12 @@ object FlashPolicy {
         flashAvailable: Boolean,
         autoSupported: Boolean,
         onSupported: Boolean,
-        fixedIsoActive: Boolean,
+        manualExposureActive: Boolean,
         suppressed: Boolean,
     ): FlashMode {
-        if (!flashAvailable || suppressed || fixedIsoActive) return FlashMode.OFF
+        // AE_MODE_OFF (used for fixed ISO, manual ISO, or manual shutter) cannot drive the LED's
+        // flash exposure, so a manual exposure request always wins over the flash preference.
+        if (!flashAvailable || suppressed || manualExposureActive) return FlashMode.OFF
         return when (requested) {
             FlashMode.AUTO -> if (autoSupported) FlashMode.AUTO else FlashMode.OFF
             FlashMode.ON -> if (onSupported) FlashMode.ON else FlashMode.OFF

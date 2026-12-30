@@ -3,10 +3,13 @@ package com.example.lucid400
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.net.Uri
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,14 +18,21 @@ import com.example.lucid400.camera.CameraController
 import com.example.lucid400.camera.CameraDetector
 import com.example.lucid400.camera.CameraPipeline
 import com.example.lucid400.camera.CapturePayload
+import com.example.lucid400.camera.CropLensCatalog
 import com.example.lucid400.camera.DeviceCapabilities
 import com.example.lucid400.camera.DeviceOrientationTracker
+import com.example.lucid400.camera.ExposureReadout
 import com.example.lucid400.camera.LensOption
+import com.example.lucid400.camera.ProExposurePolicy
+import com.example.lucid400.camera.ProExposureState
+import com.example.lucid400.camera.captureResultExposureTimeNs
+import com.example.lucid400.camera.captureResultIso
 import com.example.lucid400.camera.captureResultExposureLabel
 import com.example.lucid400.data.MediaRepository
 import com.example.lucid400.data.PhotoRecord
 import com.example.lucid400.data.toCompactJson
 import com.example.lucid400.film.DevelopOptions
+import com.example.lucid400.film.DigitalCrop
 import com.example.lucid400.film.FilmDevelopPipeline
 import com.example.lucid400.film.FilmMath
 import com.example.lucid400.model.FilmAspect
@@ -50,6 +60,13 @@ enum class CapturePhase { IDLE, CAPTURING }
 data class UiNotice(
     val message: String,
     val isError: Boolean = false,
+    val id: Long = System.nanoTime(),
+)
+
+/** A system delete-confirmation request raised when MediaStore will not delete directly. */
+data class PendingDeleteRequest(
+    val intentSender: IntentSender,
+    val photoCount: Int,
     val id: Long = System.nanoTime(),
 )
 
@@ -86,6 +103,14 @@ data class CameraUiState(
     /** Number of frames captured/queued so far; also drives the next frame number. */
     val exposureCount: Int = 0,
     val notice: UiNotice? = null,
+    /** In-memory professional exposure choices; reset when pro mode is turned off. */
+    val proExposure: ProExposureState = ProExposureState(),
+    /** Live ISO / shutter values reported by Camera2 or the software metering loops. */
+    val exposureReadout: ExposureReadout = ExposureReadout(),
+    /** Id of the native or cropped focal option currently selected. */
+    val selectedLensId: String? = null,
+    /** One-shot system delete request for the host activity to launch. */
+    val pendingDeleteRequest: PendingDeleteRequest? = null,
 ) {
     /** True only while the camera is actually taking a still. Develop time never sets this. */
     val isBusy: Boolean get() = phase == CapturePhase.CAPTURING
@@ -107,6 +132,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         val seed: Int,
         val capturedAt: Long,
         val cameraModel: String,
+        val lensLabel: String,
+        val focalLengthMm: Float?,
     )
 
     private val app: Application = application
@@ -114,7 +141,7 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = app.getSharedPreferences(SettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
     private val appPackageInfo = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull()
     private val currentVersionCode: Int = appPackageInfo?.longVersionCode?.toInt() ?: 0
-    private val currentVersionName: String = appPackageInfo?.versionName ?: "1.2.3"
+    private val currentVersionName: String = appPackageInfo?.versionName ?: "1.2.4"
     private val repository = MediaRepository(app)
     private val pipeline = FilmDevelopPipeline(app)
     private val sound = ShutterSound(app)
@@ -127,8 +154,13 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
     // Deliberately in-memory only: a cold start always defaults to the main lens. Within one app
     // process the user's explicit lens switch is remembered while backgrounding/resuming.
     private var preferredLensId: String? = null
+    private var preferredLensOptionId: String? = null
+    private var nativeLenses: List<LensOption> = emptyList()
     private var captureDeviceRotationDegrees: Int = 0
     private var lastFixedIsoNoticeKey: String? = null
+    private var galleryRefreshJob: Job? = null
+    private val recentlySaved = LinkedHashMap<Uri, Long>()
+    private var pendingDeletePhotoCount: Int = 0
 
     // Serial develop queue; all mutations happen on the main dispatcher. Pipeline progress updates are
     // the only background writes and use StateFlow.update (atomic copy).
@@ -156,20 +188,37 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
 
     private val cameraListener = object : CameraController.Listener {
         override fun onCameraOpening(cameraId: String) {
-            _ui.update { it.copy(cameraOpening = true, cameraOpen = false, cameraError = null) }
+            _ui.update {
+                it.copy(
+                    cameraOpening = true,
+                    cameraOpen = false,
+                    cameraError = null,
+                    exposureReadout = ExposureReadout(),
+                )
+            }
         }
 
         override fun onCameraOpened(capabilities: DeviceCapabilities) {
+            val before = _ui.value
+            val activeOption = before.lenses.firstOrNull {
+                it.id == before.selectedLensId && it.cameraId == capabilities.cameraId
+            } ?: before.lenses.firstOrNull { !it.isCrop && it.cameraId == capabilities.cameraId }
+            val pro = ProExposurePolicy.sanitize(_ui.value.proExposure, _ui.value.settings, capabilities)
             _ui.update {
                 it.copy(
                     cameraOpen = true,
                     cameraOpening = false,
                     cameraError = null,
                     capabilities = capabilities,
+                    selectedLensId = activeOption?.id ?: it.selectedLensId,
+                    proExposure = pro,
+                    exposureReadout = ExposureReadout(),
                 )
             }
             val state = _ui.value
+            if (state.selectedLensId != null) preferredLensOptionId = state.selectedLensId
             cameraController.setFixedIso(if (state.settings.fixedIso) state.settings.film.iso else null)
+            cameraController.setProExposure(ProExposurePolicy.toConfig(pro, state.settings.proMode))
             cameraController.setTapFocusEnabled(state.settings.tapFocusEnabled)
             cameraController.setFlashMode(state.settings.flashMode)
             val notice = fixedIsoNotice(state.settings, capabilities)
@@ -182,13 +231,26 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
 
         override fun onCameraClosed() {
             _preview.value = null
-            _ui.update { it.copy(cameraOpen = false, cameraOpening = false) }
+            _ui.update {
+                it.copy(
+                    cameraOpen = false,
+                    cameraOpening = false,
+                    exposureReadout = ExposureReadout(),
+                )
+            }
         }
 
         override fun onCameraError(message: String) {
             Log.w(TAG, "camera error: $message")
             _preview.value = null
-            _ui.update { it.copy(cameraOpen = false, cameraOpening = false, cameraError = message) }
+            _ui.update {
+                it.copy(
+                    cameraOpen = false,
+                    cameraOpening = false,
+                    cameraError = message,
+                    exposureReadout = ExposureReadout(),
+                )
+            }
         }
 
         override fun onPreviewFrame(bitmap: Bitmap) {
@@ -217,6 +279,10 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
 
         override fun onFlashFallback(message: String) {
             _ui.update { it.copy(notice = UiNotice(message, isError = true)) }
+        }
+
+        override fun onExposureReadoutChanged(readout: ExposureReadout) {
+            _ui.update { it.copy(exposureReadout = readout) }
         }
     }
 
@@ -284,15 +350,22 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { CameraDetector.detect(app, preferredLensId) }
             val caps = result.selection?.capabilities
+            nativeLenses = result.lenses
             _ui.update { state ->
+                val expanded = CropLensCatalog.expand(result.lenses, state.settings.cropLensesEnabled)
+                val preferred = preferredLensOptionId?.let { id -> expanded.firstOrNull { it.id == id } }
+                val selected = preferred?.takeIf { it.cameraId == caps?.cameraId }
+                    ?: expanded.firstOrNull { !it.isCrop && it.cameraId == caps?.cameraId }
                 state.copy(
                     detectionInProgress = false,
                     capabilities = caps,
-                    lenses = result.lenses,
+                    lenses = expanded,
+                    selectedLensId = selected?.id,
                     cameraError = result.error ?: if (caps == null) "未检测到可用的后置摄像头" else null,
                     cameraOpening = false,
                 )
             }
+            if (caps != null) preferredLensOptionId = _ui.value.selectedLensId
             if (caps != null && hostStarted && cameraScreenActive && hasPermission()) {
                 _ui.update { it.copy(cameraOpening = true, cameraError = null) }
                 cameraController.open(caps.cameraId)
@@ -309,19 +382,35 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             detectCapabilitiesAndOpen()
         } else {
             _preview.value = null
-            _ui.update { it.copy(cameraOpen = false, cameraOpening = true, cameraError = null) }
+            _ui.update {
+                it.copy(
+                    cameraOpen = false,
+                    cameraOpening = true,
+                    cameraError = null,
+                    exposureReadout = ExposureReadout(),
+                )
+            }
             cameraController.open(caps.cameraId)
         }
     }
 
-    /** Switch to another built-in Camera2 lens that passed the RAW + 8 MP requirement. */
+    /**
+     * Switch either to another native Camera2 lens or to a software crop of one. Crops of the
+     * currently open camera switch instantly; a different source camera is opened first.
+     */
     fun switchLens(lens: LensOption) {
         if (!hostStarted || !cameraScreenActive || !hasPermission()) return
         val state = _ui.value
-        if (state.isBusy || state.detectionInProgress) return
+        if (state.isBusy || state.detectionInProgress || state.cameraOpening) return
         val caps = lens.capabilities ?: return
-        if (!lens.eligible || caps.cameraId == state.capabilities?.cameraId) return
+        if (!lens.eligible) return
+        val sameCamera = caps.cameraId == state.capabilities?.cameraId
         preferredLensId = lens.cameraId
+        preferredLensOptionId = lens.id
+        if (sameCamera) {
+            _ui.update { it.copy(selectedLensId = lens.id, notice = null) }
+            return
+        }
         _preview.value = null
         _ui.update {
             it.copy(
@@ -330,6 +419,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
                 cameraOpening = true,
                 cameraError = null,
                 notice = null,
+                selectedLensId = lens.id,
+                exposureReadout = ExposureReadout(),
             )
         }
         // open() tears down the previous session on the camera thread; queued develop jobs keep
@@ -337,12 +428,34 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         cameraController.open(lens.cameraId)
     }
 
+    /** Keep the selected focal option valid after the crop setting or the lens list changes. */
+    private fun refreshLensesForCropSetting(
+        state: CameraUiState,
+        settings: SettingsState,
+    ): Pair<List<LensOption>, String?> {
+        val expanded = CropLensCatalog.expand(nativeLenses, settings.cropLensesEnabled)
+        val current = state.lenses.firstOrNull { it.id == state.selectedLensId }
+        val stillThere = expanded.any { it.id == state.selectedLensId }
+        val selectedId = when {
+            stillThere -> state.selectedLensId
+            else -> {
+                val sourceCamera = current?.cameraId ?: state.capabilities?.cameraId
+                expanded.firstOrNull { !it.isCrop && it.cameraId == sourceCamera }?.id
+                    ?: expanded.firstOrNull { it.cameraId == state.capabilities?.cameraId }?.id
+                    ?: state.selectedLensId
+            }
+        }
+        return expanded to selectedId
+    }
+
     private fun closeCameraNow() {
         _preview.value = null
         val state = _ui.value
         if (state.cameraOpen || state.cameraOpening) {
             cameraController.close()
-            _ui.update { it.copy(cameraOpen = false, cameraOpening = false) }
+            _ui.update {
+                it.copy(cameraOpen = false, cameraOpening = false, exposureReadout = ExposureReadout())
+            }
         }
     }
 
@@ -393,6 +506,10 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         val capturedAt = System.currentTimeMillis()
         val frameNumber = state.exposureCount + 1
         val seed = ((capturedAt xor (capturedAt ushr 32)) and 0x7FFFFFFFL).toInt()
+        val selectedLens = state.lenses.firstOrNull { it.id == state.selectedLensId }
+            ?: state.lenses.firstOrNull { !it.isCrop && it.cameraId == caps.cameraId }
+        val cropFactor = selectedLens?.cropFactor?.takeIf { it.isFinite() && it >= 1f } ?: 1f
+        val mirrorFront = settingsSnapshot.mirrorFrontCamera && caps.isFrontFacing
         val options = DevelopOptions.from(
             settings = settingsSnapshot,
             seed = seed,
@@ -400,6 +517,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             capturedAt = capturedAt,
             deviceRotationDegrees = captureDeviceRotationDegrees,
             isFrontFacing = caps.isFrontFacing,
+            mirrorHorizontal = mirrorFront,
+            cropFactor = cropFactor,
         )
         val exposureLabel = captureResultExposureLabel(payload.result)
         val captureRotation = FilmMath.captureRotationDegrees(
@@ -407,7 +526,10 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         )
         val rotationDelta = ((captureRotation - caps.sensorOrientation) % 360 + 360) % 360
         val landscapeOutput = captureRotation == 0 || captureRotation == 180
-        val thumbnail = makeJobThumbnail(_preview.value, rotationDelta, settingsSnapshot.aspect, landscapeOutput)
+        val thumbnail = makeJobThumbnail(
+            _preview.value, rotationDelta, settingsSnapshot.aspect, landscapeOutput, cropFactor,
+            mirrorHorizontal = mirrorFront,
+        )
         val modelName = buildString {
             val maker = caps.manufacturer.trim()
             val model = payload.deviceModel.trim()
@@ -425,6 +547,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             seed = seed,
             capturedAt = capturedAt,
             cameraModel = modelName,
+            lensLabel = selectedLens?.lensLabel ?: caps.lensLabel,
+            focalLengthMm = selectedLens?.focalLengthMm ?: caps.focalLengthMm,
         )
         // Immediately free the camera for the next shot; only the serial develop queue remains busy.
         _ui.update {
@@ -504,14 +628,16 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
                 aspect = job.options.aspect.label,
                 pipeline = output.report.pipeline.name,
                 cameraModel = job.cameraModel,
-                lensLabel = job.caps.lensLabel,
+                lensLabel = job.lensLabel,
                 exposureLabel = job.exposureLabel,
-                focalLengthMm = job.caps.focalLengthMm,
+                focalLengthMm = job.focalLengthMm,
                 aperture = job.caps.aperture,
                 presetVersion = job.options.film.version,
                 seed = job.seed,
                 warnings = output.report.warnings,
                 reportJson = output.report.toCompactJson(),
+                iso = captureResultIso(job.payload.result),
+                exposureTimeNs = captureResultExposureTimeNs(job.payload.result),
             )
             val saved = withContext(Dispatchers.IO) { repository.savePhoto(output.jpegBytes, tempDng, draft) }
             tempDng = null
@@ -522,7 +648,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
                     notice = notice ?: current.notice,
                 )
             }
-            refreshGallery()
+            recentlySaved[saved.uri] = System.currentTimeMillis()
+            refreshGallery(force = true)
         } catch (t: Throwable) {
             runCatching { tempDng?.delete() }
             if (t is CancellationException) throw t
@@ -549,6 +676,8 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         rotationDelta: Int,
         aspect: FilmAspect,
         landscapeOutput: Boolean,
+        cropFactor: Float,
+        mirrorHorizontal: Boolean = false,
     ): Bitmap? {
         val source = preview?.takeIf { !it.isRecycled } ?: return null
         return runCatching {
@@ -560,25 +689,29 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             val w = rotated.width
             val h = rotated.height
             val targetAspect = if (landscapeOutput) aspect.ratio else 1f / aspect.ratio
-            var cropW = w
-            var cropH = (w / targetAspect).toInt().coerceAtLeast(1)
-            if (cropH > h) {
-                cropH = h
-                cropW = (h * targetAspect).toInt().coerceAtLeast(1)
-            }
-            cropW = cropW.coerceAtMost(w)
-            cropH = cropH.coerceAtMost(h)
-            val cropped = Bitmap.createBitmap(rotated, (w - cropW) / 2, (h - cropH) / 2, cropW, cropH)
+            val focal = DigitalCrop.region(w, h, cropFactor)
+            val finalRegion = DigitalCrop.aspectRegion(focal.width, focal.height, targetAspect)
+            val cropX = focal.x + finalRegion.x
+            val cropY = focal.y + finalRegion.y
+            val cropW = finalRegion.width
+            val cropH = finalRegion.height
+            val cropped = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
+            val mirrored = if (mirrorHorizontal) {
+                Bitmap.createBitmap(
+                    cropped, 0, 0, cropped.width, cropped.height,
+                    Matrix().apply { postScale(-1f, 1f) }, true,
+                )
+            } else cropped
             val maxDim = maxOf(cropW, cropH)
             if (maxDim > 360) {
                 val scale = 360f / maxDim
                 Bitmap.createScaledBitmap(
-                    cropped,
+                    mirrored,
                     (cropW * scale).toInt().coerceAtLeast(1),
                     (cropH * scale).toInt().coerceAtLeast(1),
                     true,
                 )
-            } else cropped
+            } else mirrored
         }.getOrNull()
     }
 
@@ -589,21 +722,45 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSettings(transform: (SettingsState) -> SettingsState) {
         val state = _ui.value
         if (state.isBusy) return
-        val newSettings = transform(state.settings)
+        val transformed = transform(state.settings)
+        val newSettings = transformed.copy(
+            selectedFilmId = if (com.example.lucid400.model.FilmCatalog.exists(transformed.selectedFilmId)) {
+                transformed.selectedFilmId
+            } else state.settings.selectedFilmId,
+        )
         val fixedIsoEffective = newSettings.fixedIso && state.capabilities?.manualSensorSupported == true
         val forcedFlashOff = fixedIsoEffective && newSettings.flashMode != FlashMode.OFF
         val settingsToSave = newSettings.copy(
-            selectedFilmId = if (com.example.lucid400.model.FilmCatalog.exists(newSettings.selectedFilmId)) {
-                newSettings.selectedFilmId
-            } else state.settings.selectedFilmId,
             flashMode = if (fixedIsoEffective) FlashMode.OFF else newSettings.flashMode,
         )
         store.save(settingsToSave)
+
         val fixedIsoRelevant = state.settings.fixedIso != settingsToSave.fixedIso ||
             state.settings.selectedFilmId != settingsToSave.selectedFilmId
         if (fixedIsoRelevant) {
             cameraController.setFixedIso(if (settingsToSave.fixedIso) settingsToSave.film.iso else null)
         }
+        val proRelevant = state.settings.proMode != settingsToSave.proMode
+        val sanitizedPro = if (settingsToSave.proMode) {
+            ProExposurePolicy.sanitize(state.proExposure, settingsToSave, state.capabilities)
+        } else {
+            ProExposureState()
+        }
+        val proChanged = proRelevant || sanitizedPro != state.proExposure
+        if (proChanged) {
+            cameraController.setProExposure(ProExposurePolicy.toConfig(sanitizedPro, settingsToSave.proMode))
+        }
+
+        val cropChanged = state.settings.cropLensesEnabled != settingsToSave.cropLensesEnabled
+        val lensPair = if (cropChanged) {
+            refreshLensesForCropSetting(state, settingsToSave)
+        } else {
+            state.lenses to state.selectedLensId
+        }
+        val lensesToUse = lensPair.first
+        val selectedLensId = lensPair.second
+        if (cropChanged) preferredLensOptionId = selectedLensId
+
         val tapFocusRelevant = state.settings.tapFocusEnabled != settingsToSave.tapFocusEnabled
         if (tapFocusRelevant) {
             cameraController.setTapFocusEnabled(settingsToSave.tapFocusEnabled)
@@ -616,6 +773,12 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
             state.capabilities != null && !state.capabilities.afRegionsSupported
         ) {
             UiNotice("当前镜头不支持点按对焦。", isError = true)
+        } else null
+        val proUnsupportedNotice = if (
+            proRelevant && settingsToSave.proMode &&
+            state.capabilities != null && !state.capabilities.manualSensorSupported
+        ) {
+            UiNotice("当前镜头不支持手动 ISO / 快门，专业模式只有曝光补偿可用。", isError = true)
         } else null
         val flashConflictNotice = if (forcedFlashOff) {
             UiNotice("固定 ISO 开启时无法使用闪光灯，已关闭闪光灯。", isError = true)
@@ -631,14 +794,35 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 settings = settingsToSave,
+                lenses = lensesToUse,
+                selectedLensId = selectedLensId,
+                proExposure = sanitizedPro,
                 notice = when {
                     tapFocusNotice != null -> tapFocusNotice
+                    proUnsupportedNotice != null -> proUnsupportedNotice
                     fixedIsoRelevant || flashConflictNotice != null ->
                         combinedFixedNotice?.let { message -> UiNotice(message, isError = true) } ?: it.notice
                     else -> it.notice
                 },
             )
         }
+    }
+
+    /**
+     * Update the in-memory pro exposure choices. EV, shutter and ISO are all clamped/quantised to
+     * the current lens's Camera2 range before they reach the controller and the UI.
+     */
+    fun updateProExposure(transform: (ProExposureState) -> ProExposureState) {
+        val state = _ui.value
+        if (state.isBusy || !state.settings.proMode) return
+        val sanitized = ProExposurePolicy.sanitize(
+            transform(state.proExposure),
+            state.settings,
+            state.capabilities,
+        )
+        if (sanitized == state.proExposure) return
+        _ui.update { it.copy(proExposure = sanitized) }
+        cameraController.setProExposure(ProExposurePolicy.toConfig(sanitized, enabled = true))
     }
 
     private fun fixedIsoNotice(settings: SettingsState, caps: DeviceCapabilities?): UiNotice? {
@@ -675,20 +859,111 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(showWhatsNew = false) }
     }
 
-    fun refreshGallery() {
-        viewModelScope.launch {
-            val photos = withContext(Dispatchers.IO) { repository.listPhotos() }
-            if (photos.isNotEmpty() || _ui.value.gallery.isEmpty()) {
-                _ui.update { current ->
-                    // Keep a just-saved item if MediaStore has not exposed it yet.
-                    val missingLocal = current.gallery.filter { local ->
-                        local.uri != android.net.Uri.EMPTY && photos.none { it.uri == local.uri } &&
-                            photos.none { it.displayName == local.displayName }
-                    }
-                    current.copy(gallery = (missingLocal + photos).sortedByDescending { it.capturedAt })
-                }
+    /**
+     * Re-scan MediaStore. External deletions are reflected immediately; only a very recent save
+     * (which some MediaStore providers expose a moment later) is merged back for a few seconds.
+     */
+    fun refreshGallery(force: Boolean = false) {
+        if (!force && galleryRefreshJob?.isActive == true) return
+        if (force) galleryRefreshJob?.cancel()
+        val job = viewModelScope.launch {
+            val scan = withContext(Dispatchers.IO) { repository.scanPhotos() }
+            if (!scan.ok && _ui.value.gallery.isNotEmpty()) return@launch
+            val now = System.currentTimeMillis()
+            val expired = recentlySaved.filterValues { now - it > RECENT_SAVE_GRACE_MS }.keys.toList()
+            expired.forEach { recentlySaved.remove(it) }
+            _ui.update { current ->
+                val stillFresh = recentlySaved.keys
+                val localRecent = current.gallery.filter { it.uri in stillFresh }
+                val merged = (localRecent + scan.photos)
+                    .distinctBy { it.uri }
+                    .sortedByDescending { it.capturedAt }
+                current.copy(gallery = merged)
             }
         }
+        galleryRefreshJob = job
+    }
+
+    fun toggleFavorite(photo: PhotoRecord) {
+        val current = _ui.value.gallery.firstOrNull { it.uri == photo.uri } ?: photo
+        if (current.uri == Uri.EMPTY) return
+        val target = !current.favorite
+        _ui.update { state ->
+            state.copy(
+                gallery = state.gallery.map {
+                    if (it.uri == current.uri) it.copy(favorite = target) else it
+                }
+            )
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { repository.setFavorite(current.uri, target) }.getOrDefault(false)
+            }
+            if (ok) {
+                refreshGallery(force = true)
+            } else {
+                _ui.update { state ->
+                    state.copy(
+                        gallery = state.gallery.map {
+                            if (it.uri == current.uri) it.copy(favorite = !target) else it
+                        }
+                    )
+                }
+                toast("收藏状态保存失败")
+            }
+        }
+    }
+
+    /** Delete selected photos after the UI's confirmation dialog (and maybe a system prompt). */
+    fun deletePhotos(photos: List<PhotoRecord>) {
+        if (photos.isEmpty()) return
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) { repository.deletePhotos(photos) }
+            photos.forEach { recentlySaved.remove(it.uri) }
+            if (outcome.deletedCount > 0) refreshGallery(force = true)
+            val sender = outcome.pendingIntentSender
+            if (sender != null) {
+                pendingDeletePhotoCount = photos.size
+                _ui.update {
+                    it.copy(
+                        pendingDeleteRequest = PendingDeleteRequest(
+                            intentSender = sender,
+                            photoCount = photos.size,
+                        )
+                    )
+                }
+                if (outcome.deletedCount == 0 && outcome.pendingCount == 0) {
+                    toast("删除失败：${outcome.error ?: "系统拒绝删除"}")
+                }
+            } else if (outcome.error != null) {
+                toast("删除失败：${outcome.error}")
+            } else {
+                refreshGallery(force = true)
+                toast(if (photos.size == 1) "已删除照片" else "已删除 ${photos.size} 张照片")
+            }
+        }
+    }
+
+    fun consumePendingDeleteRequest() {
+        _ui.update { it.copy(pendingDeleteRequest = null) }
+    }
+
+    fun onSystemDeleteResult(granted: Boolean) {
+        val count = pendingDeletePhotoCount
+        pendingDeletePhotoCount = 0
+        refreshGallery(force = true)
+        toast(
+            when {
+                !granted -> "已取消删除"
+                count == 1 -> "已删除照片"
+                count > 1 -> "已删除 $count 张照片"
+                else -> "已删除"
+            }
+        )
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(app, message, Toast.LENGTH_SHORT).show()
     }
 
     override fun onCleared() {
@@ -704,6 +979,7 @@ class LucidViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "LucidViewModel"
+        private const val RECENT_SAVE_GRACE_MS = 6_000L
         private const val KEY_EXPOSURE_COUNT = "exposure_count"
         private const val KEY_ONBOARDING_SEEN = "onboarding_seen"
         private const val KEY_WHATS_NEW_SEEN_VERSION = "whats_new_seen_version"

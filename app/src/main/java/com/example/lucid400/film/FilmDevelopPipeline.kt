@@ -259,6 +259,9 @@ class FilmDevelopPipeline(private val context: Context) {
         val headroom = highlightHeadroomStops(rgbArray)
 
         onProgress(ProgressUpdate(0.44f, "光学效应 · 进入胶片曝光"))
+        if (options.cropFactor > 1.001f) {
+            notes.add("数字裁切：等效焦距倍率 ${"%.2f".format(Locale.US, options.cropFactor)}×；DNG 若有保存，仍为完整传感器画面")
+        }
         val scene = processScene(
             rgb = rgbArray, w = w, h = h, options = options, seed = options.seed,
             outputRotation = captureRotation, capturedAt = capturedAt,
@@ -368,6 +371,9 @@ class FilmDevelopPipeline(private val context: Context) {
         if (sample > 1) notes.add("Large JPG was inSampleSize-decoded by $sample for memory safety")
 
         onProgress(ProgressUpdate(0.24f, "JPG 兼容模式 · 曝光归一化"))
+        if (options.cropFactor > 1.001f) {
+            notes.add("数字裁切：等效焦距倍率 ${"%.2f".format(Locale.US, options.cropFactor)}×；成片分辨率相应下降")
+        }
         val exposureGain = normaliseExposure(rgb)
         val headroom = highlightHeadroomStops(rgb)
 
@@ -503,6 +509,9 @@ class FilmDevelopPipeline(private val context: Context) {
             rgb = rgb, w = w, h = h, aspect = options.aspect,
             rotationDegrees = outputRotation, jitter = jitter,
             jitterStrength = defects.frameJitter, seed = seed,
+            cropFactor = options.cropFactor,
+            // Mirroring is a front-camera feature; never let the flag affect a rear frame.
+            mirrorHorizontal = options.isFrontFacing && options.mirrorHorizontal,
         )
 
         onProgress(ProgressUpdate(0.91f, "水印 / 片边标记"))
@@ -547,11 +556,13 @@ class FilmDevelopPipeline(private val context: Context) {
             buffer.rewind()
             BufferedOutputStream(FileOutputStream(file), 1 shl 16).use { out ->
                 val creator = DngCreator(payload.characteristics, payload.result)
+                val captureRotation = FilmMath.captureRotationDegrees(
+                    payload.sensorOrientation, options.deviceRotationDegrees, options.isFrontFacing
+                )
                 creator.setOrientation(
-                    exifOrientationForDegrees(
-                        FilmMath.captureRotationDegrees(
-                            payload.sensorOrientation, options.deviceRotationDegrees, options.isFrontFacing
-                        )
+                    FilmMath.exifOrientation(
+                        captureRotation,
+                        mirrored = options.isFrontFacing && options.mirrorHorizontal,
                     )
                 )
                 creator.setDescription(
@@ -775,20 +786,19 @@ class FilmDevelopPipeline(private val context: Context) {
 
     private fun packBitmap(
         rgb: FloatArray, w: Int, h: Int, aspect: FilmAspect, rotationDegrees: Int,
-        jitter: Boolean, jitterStrength: Float, seed: Int,
+        jitter: Boolean, jitterStrength: Float, seed: Int, cropFactor: Float = 1f,
+        mirrorHorizontal: Boolean = false,
     ): PackedBitmap {
         val targetAspect = aspect.ratio
-        val cropW: Int
-        val cropH: Int
-        if (w.toFloat() / h >= targetAspect) {
-            cropH = h
-            cropW = (h * targetAspect).roundToInt().coerceIn(1, w)
-        } else {
-            cropW = w
-            cropH = (w / targetAspect).roundToInt().coerceIn(1, h)
-        }
-        val cropX = (w - cropW) / 2
-        val cropY = (h - cropH) / 2
+        // Apply the digital focal crop first, then the selected aspect. Doing it in this order keeps
+        // the final composition centred while the DNG (written earlier from the untouched RAW) stays
+        // at the full sensor field of view.
+        val focalRegion = DigitalCrop.region(w, h, cropFactor)
+        val aspectRegion = DigitalCrop.aspectRegion(focalRegion.width, focalRegion.height, targetAspect)
+        val cropW = aspectRegion.width
+        val cropH = aspectRegion.height
+        val cropX = focalRegion.x + aspectRegion.x
+        val cropY = focalRegion.y + aspectRegion.y
         val rotation = ((rotationDegrees % 360) + 360) % 360
         val swap = rotation == 90 || rotation == 270
         val outW = if (swap) cropH else cropW
@@ -813,13 +823,15 @@ class FilmDevelopPipeline(private val context: Context) {
 
         for (dy in 0 until outH) {
             for (dx in 0 until outW) {
+                // Mirror after orientation, before the watermark is drawn, so stamped text stays readable.
+                val outX = if (mirrorHorizontal) outW - 1 - dx else dx
                 val sx0: Float
                 val sy0: Float
                 when (rotation) {
-                    90 -> { sx0 = dy.toFloat(); sy0 = (cropH - 1 - dx).toFloat() }
-                    180 -> { sx0 = (cropW - 1 - dx).toFloat(); sy0 = (cropH - 1 - dy).toFloat() }
-                    270 -> { sx0 = (cropW - 1 - dy).toFloat(); sy0 = dx.toFloat() }
-                    else -> { sx0 = dx.toFloat(); sy0 = dy.toFloat() }
+                    90 -> { sx0 = dy.toFloat(); sy0 = (cropH - 1 - outX).toFloat() }
+                    180 -> { sx0 = (cropW - 1 - outX).toFloat(); sy0 = (cropH - 1 - dy).toFloat() }
+                    270 -> { sx0 = (cropW - 1 - dy).toFloat(); sy0 = outX.toFloat() }
+                    else -> { sx0 = outX.toFloat(); sy0 = dy.toFloat() }
                 }
                 if (!jitter) {
                     val fx = cropX + sx0.toInt()
@@ -1113,14 +1125,6 @@ class FilmDevelopPipeline(private val context: Context) {
         val format = SimpleDateFormat(pattern, Locale.US)
         format.timeZone = TimeZone.getDefault()
         return format.format(Date(ms))
-    }
-
-    /** DngCreator.setOrientation follows the EXIF orientation tags, not a raw degree value. */
-    private fun exifOrientationForDegrees(sensorOrientation: Int): Int = when (((sensorOrientation % 360) + 360) % 360) {
-        90 -> 6   // rotate 90 CW
-        180 -> 3  // rotate 180
-        270 -> 8  // rotate 270 CW
-        else -> 1 // normal
     }
 
 }

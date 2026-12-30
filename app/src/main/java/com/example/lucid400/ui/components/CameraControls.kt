@@ -12,11 +12,13 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.lucid400.camera.LensIconKind
 import com.example.lucid400.model.FlashMode
 import com.example.lucid400.model.ShutterColor
 import com.example.lucid400.ui.theme.Amber
@@ -260,283 +261,9 @@ fun ShutterButton(
 }
 
 /**
- * Side-on lens, facing right: a short chrome mount at the rear (left), the ribbed barrel and a
- * straight cylindrical hood at the front (right). Ultra-wide, main and telephoto lenses use
- * different barrel lengths so the bottom-right icon follows the active focal-length class.
+ * Small, low-key flash switch. Off is completely frameless; a subtle translucent frame only appears
+ * once the user has selected Auto or On. Tap cycles Off → Auto → On.
  */
-@Composable
-fun SideLensIcon(
-    modifier: Modifier = Modifier,
-    kind: LensIconKind = LensIconKind.MAIN,
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val axisY = h * 0.45f
-        val totalW = w * when (kind) {
-            LensIconKind.ULTRA_WIDE -> 0.62f
-            LensIconKind.MAIN -> 0.74f
-            LensIconKind.TELEPHOTO -> 0.92f
-        }
-        val x0 = (w - totalW) / 2f
-        val x1 = x0 + totalW
-
-        val mountW = w * 0.046f
-        val rearW = w * 0.060f
-        val hoodW = w * when (kind) {
-            LensIconKind.ULTRA_WIDE -> 0.130f
-            LensIconKind.MAIN -> 0.155f
-            LensIconKind.TELEPHOTO -> 0.205f
-        }
-        val barrelX = x0 + mountW + rearW
-        val barrelEnd = x1 - hoodW
-        val barrelW = (barrelEnd - barrelX).coerceAtLeast(w * 0.10f)
-
-        // A single soft contact shadow.
-        drawOval(
-            color = Color.Black.copy(alpha = 0.46f),
-            topLeft = Offset(x0 + totalW * 0.07f, h * 0.80f),
-            size = Size(totalW * 0.86f, h * 0.085f),
-        )
-
-        val barrelH = h * 0.47f
-        val barrelTop = axisY - barrelH / 2f
-        // Only a little larger than the barrel: a real cylindrical hood, not a flared block.
-        val hoodH = barrelH * 1.08f
-        val hoodTop = axisY - hoodH / 2f
-        val mountH = h * 0.32f
-        val mountTop = axisY - mountH / 2f
-        val fine = w * 0.006f
-
-        // Short chrome bayonet mount at the rear.
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFFF0EDE4), Color(0xFFA6A9AC), Color(0xFF535558), Color(0xFFD4D2CA)),
-                startY = mountTop,
-                endY = mountTop + mountH,
-            ),
-            topLeft = Offset(x0, mountTop),
-            size = Size(mountW, mountH),
-            cornerRadius = CornerRadius(w * 0.010f, w * 0.010f),
-        )
-        drawRoundRect(
-            color = Color(0xFF1D1F22),
-            topLeft = Offset(x0 + mountW * 0.26f, mountTop + mountH * 0.22f),
-            size = Size(mountW * 0.22f, mountH * 0.56f),
-            cornerRadius = CornerRadius(w * 0.005f, w * 0.005f),
-        )
-        drawLine(
-            color = Color.White.copy(alpha = 0.55f),
-            start = Offset(x0 + mountW * 0.15f, mountTop + mountH * 0.16f),
-            end = Offset(x0 + mountW * 0.85f, mountTop + mountH * 0.16f),
-            strokeWidth = w * 0.005f,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = Color.Black.copy(alpha = 0.30f),
-            start = Offset(x0 + mountW * 0.15f, mountTop + mountH * 0.88f),
-            end = Offset(x0 + mountW * 0.85f, mountTop + mountH * 0.88f),
-            strokeWidth = w * 0.006f,
-            cap = StrokeCap.Round,
-        )
-
-        // Narrow rear barrel, then the main barrel.
-        val rearH = h * 0.42f
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFF66696C), Color(0xFF2B2D30), Color(0xFF0A0B0C)),
-                startY = axisY - rearH / 2f,
-                endY = axisY + rearH / 2f,
-            ),
-            topLeft = Offset(x0 + mountW, axisY - rearH / 2f),
-            size = Size(rearW, rearH),
-            cornerRadius = CornerRadius(w * 0.010f, w * 0.010f),
-        )
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFF73777A), Color(0xFF303337), Color(0xFF151719), Color(0xFF040405)),
-                startY = barrelTop,
-                endY = barrelTop + barrelH,
-            ),
-            topLeft = Offset(barrelX, barrelTop),
-            size = Size(barrelW, barrelH),
-            cornerRadius = CornerRadius(w * 0.009f, w * 0.009f),
-        )
-        // Subtle bright lip where the rear barrel meets the main barrel.
-        drawLine(
-            color = Color.White.copy(alpha = 0.18f),
-            start = Offset(barrelX + w * 0.006f, barrelTop + barrelH * 0.14f),
-            end = Offset(barrelX + w * 0.006f, barrelTop + barrelH * 0.86f),
-            strokeWidth = w * 0.0045f,
-            cap = StrokeCap.Round,
-        )
-
-        // Ribbed zoom ring, kept close to the rear like a real short-tele zoom.
-        val ringX = barrelX + barrelW * 0.21f
-        val ringW = barrelW * 0.39f
-        val ringTop = barrelTop - h * 0.014f
-        val ringH = barrelH + h * 0.028f
-        drawRoundRect(
-            color = Color(0xFF1F2124),
-            topLeft = Offset(ringX, ringTop),
-            size = Size(ringW, ringH),
-            cornerRadius = CornerRadius(w * 0.007f, w * 0.007f),
-        )
-        val ribCount = 16
-        for (i in 0 until ribCount) {
-            val x = ringX + ringW * (i + 0.5f) / ribCount
-            drawLine(
-                color = if (i % 2 == 0) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.48f),
-                start = Offset(x, ringTop + h * 0.028f),
-                end = Offset(x, ringTop + ringH - h * 0.028f),
-                strokeWidth = w * 0.004f,
-            )
-        }
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.15f),
-            topLeft = Offset(ringX, ringTop + h * 0.005f),
-            size = Size(ringW, h * 0.012f),
-            cornerRadius = CornerRadius(w * 0.004f, w * 0.004f),
-        )
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.35f),
-            topLeft = Offset(ringX, ringTop + ringH - h * 0.017f),
-            size = Size(ringW, h * 0.012f),
-            cornerRadius = CornerRadius(w * 0.004f, w * 0.004f),
-        )
-
-        // Small distance-scale window with fine ticks and an amber index.
-        val windowX = barrelX + barrelW * 0.69f
-        val windowW = w * 0.045f
-        val windowH = barrelH * 0.62f
-        val windowTop = axisY - windowH / 2f
-        drawRoundRect(
-            color = Color(0xFF111214),
-            topLeft = Offset(windowX, windowTop),
-            size = Size(windowW, windowH),
-            cornerRadius = CornerRadius(w * 0.006f, w * 0.006f),
-        )
-        for (i in 0..4) {
-            val y = windowTop + windowH * (0.16f + i * 0.15f)
-            drawLine(
-                color = Color(0xFFD8D3C6).copy(alpha = 0.62f),
-                start = Offset(windowX + windowW * 0.20f, y),
-                end = Offset(windowX + windowW * (if (i % 2 == 0) 0.78f else 0.58f), y),
-                strokeWidth = fine,
-            )
-        }
-        drawCircle(
-            color = Color(0xFFE69A4A),
-            radius = w * 0.006f,
-            center = Offset(windowX + windowW * 0.50f, windowTop + windowH * 0.88f),
-        )
-
-        // Tiny AF/MF switch on the lower barrel.
-        val switchW = w * 0.046f
-        val switchH = h * 0.085f
-        val switchX = barrelX + barrelW * 0.08f
-        val switchTop = axisY + barrelH * 0.24f
-        drawRoundRect(
-            color = Color(0xFF111214),
-            topLeft = Offset(switchX, switchTop),
-            size = Size(switchW, switchH),
-            cornerRadius = CornerRadius(w * 0.006f, w * 0.006f),
-        )
-        drawRoundRect(
-            color = Color(0xFF777B7E),
-            topLeft = Offset(switchX + switchW * 0.20f, switchTop + switchH * 0.16f),
-            size = Size(switchW * 0.26f, switchH * 0.50f),
-            cornerRadius = CornerRadius(w * 0.003f, w * 0.003f),
-        )
-
-        // Soft top-edge reflection along the barrel.
-        drawLine(
-            color = Color.White.copy(alpha = 0.20f),
-            start = Offset(barrelX + barrelW * 0.03f, barrelTop + barrelH * 0.12f),
-            end = Offset(barrelEnd - barrelW * 0.03f, barrelTop + barrelH * 0.12f),
-            strokeWidth = w * 0.009f,
-            cap = StrokeCap.Round,
-        )
-
-        // Front collar between the barrel and the hood.
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFF9A9DA0), Color(0xFF404346), Color(0xFF0B0C0D)),
-                startY = axisY - hoodH * 0.47f,
-                endY = axisY + hoodH * 0.47f,
-            ),
-            topLeft = Offset(barrelEnd - w * 0.010f, axisY - hoodH * 0.47f),
-            size = Size(w * 0.030f, hoodH * 0.94f),
-            cornerRadius = CornerRadius(w * 0.008f, w * 0.008f),
-        )
-        for (i in 0..2) {
-            val x = barrelEnd - w * 0.006f + i * w * 0.0055f
-            drawLine(
-                color = Color.Black.copy(alpha = 0.25f),
-                start = Offset(x, axisY - hoodH * 0.40f),
-                end = Offset(x, axisY + hoodH * 0.40f),
-                strokeWidth = w * 0.0025f,
-            )
-        }
-
-        // Cylindrical lens hood: parallel top and bottom edges, rounded ends, no flare.
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                colorStops = arrayOf(
-                    0.00f to Color(0xFF85898C),
-                    0.10f to Color(0xFF45484B),
-                    0.36f to Color(0xFF202224),
-                    0.75f to Color(0xFF0A0B0C),
-                    1.00f to Color(0xFF030304),
-                ),
-                startY = hoodTop,
-                endY = hoodTop + hoodH,
-            ),
-            topLeft = Offset(x1 - hoodW, hoodTop),
-            size = Size(hoodW, hoodH),
-            cornerRadius = CornerRadius(w * 0.010f, w * 0.010f),
-        )
-        // Fine top highlight and a darker bottom edge follow the cylinder.
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.22f),
-            topLeft = Offset(x1 - hoodW + w * 0.012f, hoodTop + hoodH * 0.12f),
-            size = Size(hoodW - w * 0.024f, w * 0.006f),
-            cornerRadius = CornerRadius(w * 0.003f, w * 0.003f),
-        )
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.35f),
-            topLeft = Offset(x1 - hoodW + w * 0.008f, hoodTop + hoodH * 0.86f),
-            size = Size(hoodW - w * 0.016f, w * 0.006f),
-            cornerRadius = CornerRadius(w * 0.003f, w * 0.003f),
-        )
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.46f),
-            topLeft = Offset(x1 - hoodW, hoodTop),
-            size = Size(hoodW, hoodH),
-            cornerRadius = CornerRadius(w * 0.010f, w * 0.010f),
-            style = Stroke(width = w * 0.0045f),
-        )
-        // Narrow metal lip at the very front of the hood.
-        drawRoundRect(
-            brush = Brush.verticalGradient(
-                listOf(Color(0xFFC7C3B9), Color(0xFF74777A), Color(0xFF242628), Color(0xFF090A0A)),
-                startY = hoodTop + hoodH * 0.06f,
-                endY = hoodTop + hoodH * 0.94f,
-            ),
-            topLeft = Offset(x1 - w * 0.020f, hoodTop + hoodH * 0.06f),
-            size = Size(w * 0.015f, hoodH * 0.88f),
-            cornerRadius = CornerRadius(w * 0.005f, w * 0.005f),
-        )
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.44f),
-            topLeft = Offset(x1 - w * 0.027f, hoodTop + hoodH * 0.085f),
-            size = Size(w * 0.0045f, hoodH * 0.83f),
-            cornerRadius = CornerRadius(w * 0.002f, w * 0.002f),
-        )
-    }
-}
-
-/** Compact strip-style flash switch. Tap cycles Off → Auto → On. */
 @Composable
 fun FlashModeButton(
     mode: FlashMode,
@@ -551,18 +278,19 @@ fun FlashModeButton(
         FlashMode.ON -> Icons.Rounded.FlashOn
     }
     val label = when (mode) {
-        FlashMode.OFF -> "闪光 关闭"
-        FlashMode.AUTO -> "闪光 自动"
-        FlashMode.ON -> "闪光 开启"
+        FlashMode.OFF -> "关闭"
+        FlashMode.AUTO -> "自动"
+        FlashMode.ON -> "开启"
     }
     val shape = RoundedCornerShape(50)
+    val active = mode != FlashMode.OFF
     Box(
         modifier = modifier
-            .size(width = 96.dp, height = 30.dp)
-            .alpha(if (enabled) 1f else 0.50f)
+            .height(30.dp)
+            .alpha(if (enabled) 1f else 0.38f)
             .clip(shape)
-            .background(if (mode == FlashMode.OFF) Color.White.copy(alpha = 0.055f) else Amber.copy(alpha = 0.12f))
-            .border(1.dp, if (mode == FlashMode.OFF) Color.White.copy(alpha = 0.11f) else Amber.copy(alpha = 0.30f), shape)
+            .background(if (active) Amber.copy(alpha = 0.10f) else Color.Transparent)
+            .border(1.dp, if (active) Amber.copy(alpha = 0.24f) else Color.Transparent, shape)
             .semantics {
                 this.contentDescription = description
                 role = androidx.compose.ui.semantics.Role.Button
@@ -572,59 +300,80 @@ fun FlashModeButton(
                 role = androidx.compose.ui.semantics.Role.Button,
                 onClickLabel = "切换闪光灯",
                 onClick = onClick,
-            ),
+            )
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (mode == FlashMode.OFF) PaperDim else Amber,
-                modifier = Modifier.size(14.dp),
+                tint = if (active) Amber else PaperDim.copy(alpha = 0.78f),
+                modifier = Modifier.size(12.dp),
             )
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(3.dp))
             Text(
                 text = label,
-                color = if (mode == FlashMode.OFF) PaperDim else Amber,
+                color = if (active) Amber else PaperDim.copy(alpha = 0.78f),
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 9.sp,
-                letterSpacing = 0.2.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 8.5.sp,
+                letterSpacing = 0.1.sp,
                 maxLines = 1,
             )
         }
     }
 }
 
-/** Side-view lens entry for the bottom-right corner. Opens the compact lens picker. */
+/** Borderless current-focal-length entry for the bottom-right corner. Opens the focal picker. */
 @Composable
-fun LensButton(
+fun FocalLengthButton(
+    focalText: String,
+    isCrop: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    lensKind: LensIconKind = LensIconKind.MAIN,
 ) {
     Box(
         modifier = modifier
-            .size(width = 74.dp, height = 46.dp)
-            .alpha(if (enabled) 1f else 0.42f)
-            .clip(RoundedCornerShape(12.dp))
+            .height(36.dp)
+            .widthIn(min = 62.dp)
+            .alpha(if (enabled) 1f else 0.40f)
+            .clip(RoundedCornerShape(10.dp))
             .semantics {
-                contentDescription = "切换镜头"
+                contentDescription = "当前焦段 $focalText${if (isCrop) "，裁切" else ""}，点按切换"
                 role = androidx.compose.ui.semantics.Role.Button
             }
             .clickable(
                 enabled = enabled,
                 role = androidx.compose.ui.semantics.Role.Button,
-                onClickLabel = "打开镜头选择",
+                onClickLabel = "打开焦段选择",
                 onClick = onClick,
-            ),
+            )
+            .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        SideLensIcon(
-            modifier = Modifier.size(width = 68.dp, height = 42.dp),
-            kind = lensKind,
-        )
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = focalText,
+                color = Paper,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                letterSpacing = (-0.3).sp,
+                maxLines = 1,
+            )
+            if (isCrop) {
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    text = "裁切",
+                    color = PaperDim,
+                    fontSize = 7.5.sp,
+                    letterSpacing = 0.4.sp,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                )
+            }
+        }
     }
 }
 
