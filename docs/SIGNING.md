@@ -1,6 +1,6 @@
 # Lucid 400 发布签名指南
 
-这份说明适用于把 **1.2.3** 及后续版本上传到 GitHub Releases 或应用商店。  
+这份说明适用于把 **1.2.4** 及后续版本上传到 GitHub Releases 或应用商店。  
 正式发布前，请使用**你自己的发布私钥**签名；仓库里不会包含、也不应该提交任何私钥或密码。
 
 1.2.2 是 Lucid 400 的首个公开版本，不需要兼容此前内部版本使用的任何测试签名；请把本次使用的发布密钥妥善保存，后续更新必须继续使用同一把密钥。
@@ -124,7 +124,7 @@ $apksigner = "$env:ANDROID_HOME\build-tools\36.0.0\apksigner.bat"
 & $apksigner sign `
   --ks "C:\Users\you\keys\lucid400-release.jks" `
   --ks-key-alias lucid400 `
-  --out ".\release\lucid400-1.2.3.apk" `
+  --out ".\release\lucid400-1.2.4.apk" `
   ".\app\build\outputs\apk\release\app-release-unsigned.apk"
 ```
 
